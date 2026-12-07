@@ -2,8 +2,8 @@
 import React, { useState, useEffect, useMemo, useRef } from "react";
 
 // ---------- AI 서사 생성 API 설정 ----------
-// 주의: AI API 서버는 브라우저에서 직접 호출하면 CORS로 차단되므로,
-// 자신이 배포한 프록시 주소를 [설정]에 입력해야 합니다.
+// AI API 서버는 브라우저에서 직접 호출하면 CORS로 차단되므로 프록시를 거칩니다.
+// 배포된 사이트에서는 같은 주소의 프록시 함수가 자동으로 사용됩니다(별도 설정 불필요).
 // API 키는 프록시(netlify/functions/chat.mjs)의 환경변수로만 관리합니다. 클라이언트에는 키가 없습니다.
 
 const MISTRAL_MODEL = "mistral-small-latest";
@@ -164,12 +164,20 @@ export default function App() {
     } catch (err2) {}
     return "";
   });
-  const [showSettings, setShowSettings] = useState(false);
   // 팀 실시간 연결 상태
   const [roomCode, setRoomCode] = useState("");
-  const [roomInput, setRoomInput] = useState("");
   const [isHost, setIsHost] = useState(false);
   const [roomConnected, setRoomConnected] = useState(false);
+  const [shareLink, setShareLink] = useState("");
+  const [invitedRoom] = useState(function () {
+    // 초대 링크(#room=코드)로 접속하면 시작하자마자 방에 자동으로 들어갑니다.
+    try {
+      var h = window.location.hash || "";
+      var m = h.match(/room=([A-Za-z0-9]+)/);
+      return m ? m[1].toUpperCase() : "";
+    } catch (e) { return ""; }
+  });
+  const autoJoinRef = useRef(false);
   const [roomMembers, setRoomMembers] = useState([]);
   const [sharedComments, setSharedComments] = useState([]);
   const [roomStatus, setRoomStatus] = useState("");
@@ -276,7 +284,7 @@ export default function App() {
       return;
     }
     if (!apiEndpoint.trim()) {
-      setAiError("API 주소가 설정되지 않았습니다. [설정]에서 프록시 주소를 입력해 주세요.");
+      setAiError("AI 서버 주소를 찾을 수 없습니다. 배포된 사이트 주소로 접속해 주세요.");
       return;
     }
     setAiLoading(true);
@@ -295,7 +303,7 @@ export default function App() {
       pushLog("AI 서사 생성 완료 (" + ss.length + "문장)");
     } catch (err) {
       if (err && err instanceof TypeError) {
-        setAiError("API 서버에 접근하지 못했습니다. 브라우저에서 AI 서버로의 직접 호출은 CORS 정책으로 차단됩니다. [설정]에서 프록시 주소를 확인해 주세요.");
+        setAiError("API 서버에 접근하지 못했습니다. 배포된 사이트에서 사용해 주세요.");
         pushLog("AI 서사 생성 실패 (네트워크/CORS 차단)");
       } else {
         const msg = err && err.message ? err.message : "알 수 없는 오류";
@@ -366,9 +374,12 @@ export default function App() {
           setRoomCode(code);
           setRoomConnected(true);
           setRoomStatus("");
+          var link = "";
+          try { link = window.location.origin + window.location.pathname + "#room=" + code; } catch (e2) { link = "#room=" + code; }
+          setShareLink(link);
           sharedRef.current = { sentences: sentences.slice(), sharedComments: [], members: [{ name: nickname || "방장", topic: expertTopic }] };
           setRoomMembers(sharedRef.current.members.slice());
-          pushLog("팀 방 생성 (코드 " + code + ") · 팀원이 코드로 참가할 수 있습니다");
+          pushLog("팀 방 생성 · 초대 링크를 팀원에게 보내세요");
         });
         peer.on("connection", function (conn) {
           connsRef.current = connsRef.current.concat([conn]);
@@ -388,10 +399,10 @@ export default function App() {
     });
   };
 
-  const joinRoom = function () {
-    var code = roomInput.trim().toUpperCase();
+  const joinRoom = function (code) {
+    code = (code || "").trim().toUpperCase();
     if (roomConnected) return;
-    if (!code) { setRoomStatus("방 코드를 입력해 주세요."); return; }
+    if (!code) { setRoomStatus("방 코드가 없습니다. 방장에게 초대 링크를 받아 주세요."); return; }
     setRoomStatus("방에 접속하는 중...");
     loadPeerLib(function (ok) {
       if (!ok) {
@@ -443,10 +454,23 @@ export default function App() {
     setRoomMembers([]);
     setSharedComments([]);
     setRoomCode("");
-    setRoomInput("");
+    setShareLink("");
     setRoomStatus("");
     pushLog("팀 연결 종료");
   };
+
+  const copyShareLink = function () {
+    try { navigator.clipboard.writeText(shareLink); } catch (e) {}
+    setRoomStatus("초대 링크: " + shareLink);
+  };
+
+  // 초대 링크로 접속한 학생은 시작 버튼을 누르면 방에 자동으로 들어갑니다.
+  useEffect(function () {
+    if (started && invitedRoom && !autoJoinRef.current) {
+      autoJoinRef.current = true;
+      joinRoom(invitedRoom);
+    }
+  }, [started]);
   const addComment = function (idx) {
     if (!draftText.trim()) return;
     const cmt = { idx: idx, side: draftSide, text: draftText, author: nickname || "학생" };
@@ -493,6 +517,11 @@ export default function App() {
           <div className="text-[11px] font-bold text-indigo-600 mb-1">직소(Jigsaw) 학습지</div>
           <h1 className="text-xl font-bold text-slate-900 mb-1">모둠 학습 워크플로우</h1>
           <p className="text-sm text-slate-500 mb-6">전문가 그룹에서 서사를 분석·수정하고, 원모둠에서 동료의 서사와 비교합니다. 이름 대신 닉네임을 사용하세요.</p>
+          {invitedRoom && (
+            <div className="mb-4 bg-indigo-50 border border-indigo-200 rounded-md px-3 py-2 text-[11px] text-indigo-700">
+              방 초대 링크로 접속했습니다 (방 코드 {invitedRoom}). 학습 시작을 누르면 방에 자동으로 들어갑니다.
+            </div>
+          )}
           <div className="space-y-4">
             <div>
               <label className="text-xs font-semibold text-slate-600">닉네임</label>
@@ -598,22 +627,29 @@ export default function App() {
                       </span>
                     )}
                   </div>
-                  <p className="text-[11px] text-slate-500 mb-3">전문가 그룹원들과 같은 방에 들어가면 서사와 주장·반박 코멘트가 서로 실시간으로 공유됩니다. 한 명이 방을 만들고, 나머지는 방 코드로 참가하세요. 방장의 화면이 기준이 되며, 방장이 나가면 방이 닫힙니다.</p>
+                  <p className="text-[11px] text-slate-500 mb-3">한 명이 방을 만들고 초대 링크를 보내면, 팀원은 링크를 누르는 것만으로 방에 들어와 서사와 주장·반박 코멘트가 실시간으로 공유됩니다. 방장 화면이 기준이며, 방장이 나가면 방이 닫힙니다.</p>
                   {!roomConnected ? (
                     <div className="flex flex-wrap items-center gap-2">
                       <button onClick={createRoom} className="text-xs font-bold bg-indigo-600 text-white px-3 py-2 rounded-md hover:bg-indigo-700">방 만들기</button>
-                      <input value={roomInput} onChange={function (e) { setRoomInput(e.target.value.toUpperCase()); }}
-                        placeholder="방 코드 (예: A7K2QM)"
-                        className="text-sm border border-slate-300 rounded-md p-2 w-44 focus:outline-none focus:ring-2 focus:ring-indigo-400" />
-                      <button onClick={joinRoom} className="text-xs font-bold bg-white text-slate-600 border border-slate-300 px-3 py-2 rounded-md hover:border-indigo-400">참가</button>
+                      {invitedRoom && (
+                        <button onClick={function () { joinRoom(invitedRoom); }} className="text-xs font-bold bg-white text-slate-600 border border-slate-300 px-3 py-2 rounded-md hover:border-indigo-400">초대받은 방에 다시 접속</button>
+                      )}
                     </div>
                   ) : (
-                    <div className="flex flex-wrap items-center gap-3">
-                      <span className="text-[11px] text-slate-600">참가자: {roomMembers.map(function (m) { return m.name; }).join(", ")}</span>
-                      <button onClick={leaveRoom} className="text-[11px] font-bold text-rose-600 border border-rose-200 px-3 py-1.5 rounded-md hover:border-rose-400">연결 끊기</button>
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap items-center gap-3">
+                        <span className="text-[11px] text-slate-600">참가자: {roomMembers.map(function (m) { return m.name; }).join(", ")}</span>
+                        <button onClick={leaveRoom} className="text-[11px] font-bold text-rose-600 border border-rose-200 px-3 py-1.5 rounded-md hover:border-rose-400">연결 끊기</button>
+                      </div>
+                      {isHost && (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button onClick={copyShareLink} className="text-[11px] font-bold bg-white text-slate-600 border border-slate-300 px-3 py-1.5 rounded-md hover:border-indigo-400">초대 링크 복사</button>
+                          <span className="text-[10px] text-slate-500 break-all select-all">{shareLink}</span>
+                        </div>
+                      )}
                     </div>
                   )}
-                  {roomStatus && <div className="text-[11px] text-rose-600 mt-2">{roomStatus}</div>}
+                  {roomStatus && <div className="text-[11px] text-slate-600 mt-2 break-all">{roomStatus}</div>}
                 </div>
 
                 {sentences.length === 0 ? (
@@ -644,17 +680,7 @@ export default function App() {
                         className={"text-xs font-bold px-4 py-2 rounded-md " + (aiLoading ? "bg-indigo-300 text-white cursor-not-allowed" : "bg-indigo-600 text-white hover:bg-indigo-700")}>
                         {aiLoading ? "AI 서사 생성 중..." : "AI 서사 생성"}
                       </button>
-                      <button onClick={function () { setShowSettings(!showSettings); }}
-                        className="text-xs font-bold bg-white text-slate-600 border border-slate-300 px-3 py-2 rounded-md hover:border-indigo-400">설정</button>
                     </div>
-                    {showSettings && (
-                      <div className="mt-3 bg-slate-50 border border-slate-200 rounded-md p-3">
-                        <div className="text-[11px] font-bold text-slate-600 mb-1">API 주소 (서버 프록시)</div>
-                        <p className="text-[10px] text-slate-500 mb-2">배포된 사이트에서는 이 사이트의 프록시 함수 주소가 자동으로 설정되므로 따로 입력할 필요가 없습니다. 다른 주소를 쓰고 싶을 때만 변경하세요. 입력한 주소는 이 브라우저에 저장됩니다.</p>
-                        <input value={apiEndpoint} placeholder="https://내사이트.netlify.app/.netlify/functions/chat" onChange={function (e) { setApiEndpoint(e.target.value); try { window.localStorage.setItem("jigsawApiEndpoint", e.target.value); } catch (err) {} }}
-                          className="w-full text-xs border border-slate-300 rounded-md p-2 focus:outline-none focus:ring-2 focus:ring-indigo-400" />
-                      </div>
-                    )}
                     {aiError && <div className="text-[11px] text-rose-600 mt-2 bg-rose-50 border border-rose-200 rounded-md px-3 py-2">{aiError}</div>}
 
                     <div className="border-t border-dashed border-slate-200 mt-4 pt-3">
