@@ -141,7 +141,7 @@ const STEPS = [
   { no: 2, title: "수정 서사", loc: "expert", req: "수정 서사 30자 이상 작성" },
   { no: 3, title: "원모둠 이동", loc: "move", req: "내 원모둠을 선택하고 이동" },
   { no: 4, title: "서사 비교", loc: "home", req: "동료 3명의 서사를 모두 메모하고, 공통점·차이점 작성" },
-  { no: 5, title: "감상·제출", loc: "home", req: "감상 작성 후 학습지 제출" },
+  { no: 5, title: "감상·제출", loc: "home", req: "감상 작성 후 학습지 PDF로 내려받기" },
 ];
 
 // ---------- 유틸 ----------
@@ -170,6 +170,12 @@ function stamp() {
 // - 허브가 사라지면 서버 presence가 다음 첫 입장자를 허브로 알려주고, 팀원들은 자동으로 새
 //   허브에 다시 직접 연결된다.
 // - 4초마다 서로 핑을 보내고 16초 이상 응답이 없는 연결만 끊고 다시 잇는다.
+//
+// ---- 다음에 개발할 것 (RTC 개선 예정 · 지금은 동작하는 코드를 먼저 정리만 해 둠) ----
+// 1) TURN 중계 서버: 기기 간 직접 통로까지 막는 와이파이 정책에서도 연결되게 한다 (무료/저가 TURN 서비스 검토 후 도입).
+// 2) 연결 상태 배지: "연결 중 / 끊김"을 화면에 표시해 학생이 상태를 바로 알게 한다.
+// 3) 대규모 방: 한 허브에 30명 이상 몰리는 경우 허브 부하를 여러 개로 나눈다.
+// 4) 학급 간 방 분리: 방 아이디에 학급 번호를 넣어 서로 다른 학급이 섞이지 않게 한다.
 
 var RTC_ICE = { iceServers: [{ urls: "stun:stun.l.google.com:19302" }] };
 
@@ -529,10 +535,9 @@ export default function App() {
   // 단계 1: 서사 분석
   const [rawText, setRawText] = useState("");
   const [sentences, setSentences] = useState([]);
-  const [openSentence, setOpenSentence] = useState(null);
-  const [comments, setComments] = useState({}); // {index: [{side, text}]}
-  const [draftSide, setDraftSide] = useState("주장");
-  const [draftText, setDraftText] = useState("");
+  const [openMap, setOpenMap] = useState({});    // 펼친 문장: {index: true} (여러 문장을 동시에 열어 둘 수 있다)
+  const [comments, setComments] = useState({});  // {index: [{id, side, text, author, ts}]}
+  const [draftMap, setDraftMap] = useState({});   // 문장별 작성 중 상태: {index: {side, text}} (다른 문장을 만져도 지워지지 않는다)
   const [topic, setTopic] = useState("");
   const [material, setMaterial] = useState("");
   const [fileName, setFileName] = useState("");
@@ -598,6 +603,8 @@ export default function App() {
   // 단계 5: 감상·제출
   const [reflection, setReflection] = useState("");
   const [submitted, setSubmitted] = useState(false);
+  const [pdfBusy, setPdfBusy] = useState(false);  // PDF 만드는 중
+  const [pdfError, setPdfError] = useState("");   // PDF 생성 오류 메시지
 
   const [log, setLog] = useState([]);
   const pushLog = function (msg) { setLog(function (l) { return [{ t: stamp(), msg: msg }].concat(l).slice(0, 40); }); };
@@ -629,14 +636,16 @@ export default function App() {
   const resetNarrative = function () {
     setSentences([]);
     setComments({});
-    setOpenSentence(null);
+    setOpenMap({});
+    setDraftMap({});
     pushLog("서사 확보 단계로 되돌아감");
   };
   const doSplit = function () {
     const ss = splitSentences(rawText);
     setSentences(ss);
     setComments({});
-    setOpenSentence(null);
+    setOpenMap({});
+    setDraftMap({});
     if (roomConnected) {
       // 문장 나누기 결과를 방 전체에 직접 전달한다 (붙여넣은 서사로 시작해도 팀원이 따라온다)
       roomBroadcast({ type: "narrative", text: rawText, sentences: ss, by: nickname || "학생" });
@@ -695,7 +704,8 @@ export default function App() {
       setRawText(out);
       setSentences(ss);
       setComments({});
-      setOpenSentence(null);
+      setOpenMap({});
+      setDraftMap({});
       if (roomConnected) {
         // 만든 서사를 방 전체에 직접 전달한다 (허브가 모든 팀원에게 즉시 뿌린다)
         roomBroadcast({ type: "narrative", text: out, sentences: ss, by: nickname || "학생" });
@@ -855,7 +865,8 @@ export default function App() {
         setSentences(ss.slice());
         setRawText(ss.join(" "));
         setComments({});
-        setOpenSentence(null);
+        setOpenMap({});
+        setDraftMap({});
         pushLog("방의 서사를 받아 문장 " + ss.length + "개 동기화");
       }
     }
@@ -875,7 +886,8 @@ export default function App() {
     setSentences(ss.slice());
     setRawText(text || ss.join(" "));
     setComments({});
-    setOpenSentence(null);
+    setOpenMap({});
+    setDraftMap({});
     pushLog("팀원 '" + by + "'의 서사를 받아 문장 " + ss.length + "개 동기화");
   };
 
@@ -948,7 +960,8 @@ export default function App() {
         setSentences(data.sentences.slice());
         setRawText(data.sentences.join(" "));
         setComments({});
-        setOpenSentence(null);
+        setOpenMap({});
+        setDraftMap({});
         pushLog("이 기기에 저장된 방 서사를 복원함 (" + data.sentences.length + "문장)");
       }
       if (data && data.comments && data.comments.length > 0) {
@@ -1048,13 +1061,33 @@ export default function App() {
       );
     } catch (e) {}
   }, [sentences, sharedComments]);
+  // 이 문장의 코멘트 대화(내 것 + 팀원 것)를 시간 순으로 모은다. 같은 코멘트가 두 목록에 있으면 아이디로 한 번만 센다.
+  const threadFor = function (idx) {
+    var seen = {};
+    var out = [];
+    function push(c) {
+      if (!c || !c.id || seen[c.id]) return;
+      seen[c.id] = true;
+      out.push(c);
+    }
+    const mine = comments[idx] || [];
+    for (var i = 0; i < mine.length; i++) push(mine[i]);
+    for (var j = 0; j < sharedComments.length; j++) {
+      if (sharedComments[j] && sharedComments[j].idx === idx) push(sharedComments[j]);
+    }
+    out.sort(function (a, b) { return (a.ts || 0) - (b.ts || 0); });
+    return out;
+  };
+  const fmtTs = function (ts) {
+    try { return new Date(ts).toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit" }); } catch (e) { return ""; }
+  };
   const addComment = function (idx) {
-    if (!draftText.trim()) return;
-    const cmt = { id: "c" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7), idx: idx, side: draftSide, text: draftText, author: nickname || "학생", ts: Date.now() };
+    const d = draftMap[idx] || { side: "주장", text: "" };
+    if (!d.text.trim()) return;
+    const cmt = { id: "c" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7), idx: idx, side: d.side, text: d.text.trim(), author: nickname || "학생", ts: Date.now() };
     setComments(function (prev) {
       const next = Object.assign({}, prev);
-      const list = (next[idx] || []).concat([{ side: draftSide, text: draftText }]);
-      next[idx] = list;
+      next[idx] = (next[idx] || []).concat([cmt]);
       return next;
     });
     if (roomConnected) {
@@ -1063,11 +1096,30 @@ export default function App() {
       setSharedComments(function (cur) { return cur.concat([cmt]); });
       roomBroadcast({ type: "comment", comment: cmt });
     }
-    pushLog("문장 " + (idx + 1) + "에 " + draftSide + " 코멘트 작성");
-    setDraftText("");
+    pushLog("문장 " + (idx + 1) + "에 " + d.side + " 코멘트 작성");
+    // 작성란은 비우지만 그 문장의 대화창은 그대로 열려 있다
+    setDraftMap(function (cur) {
+      const next = Object.assign({}, cur);
+      next[idx] = { side: d.side, text: "" };
+      return next;
+    });
   };
+  // 문장을 누르면 그 문장의 대화창이 열린다. 다른 문장을 열어도 이미 열린 대화창은 접히지 않는다.
   const selectSentence = function (idx) {
-    setOpenSentence(function (cur) { return cur === idx ? null : idx; });
+    const wasOpen = !!openMap[idx];
+    setOpenMap(function (cur) {
+      const next = Object.assign({}, cur);
+      if (next[idx]) { delete next[idx]; } else { next[idx] = true; }
+      return next;
+    });
+    if (!wasOpen) {
+      setDraftMap(function (cur) {
+        if (cur[idx]) return cur;
+        const next = Object.assign({}, cur);
+        next[idx] = { side: "주장", text: "" };
+        return next;
+      });
+    }
   };
 
   // ---------- 단계 3 액션 ----------
@@ -1077,10 +1129,68 @@ export default function App() {
     pushLog("원모둠 이동: " + homeGroup);
   };
 
-  // ---------- 단계 5 액션 ----------
-  const submit = function () {
-    setSubmitted(true);
-    pushLog("학습지 제출 완료");
+  // ---------- 단계 5 액션: 학습지 PDF로 내려받기 (다운로드가 끝나면 제출 완료로 기록) ----------
+  const downloadPdf = async function () {
+    if (pdfBusy) return;
+    var jsPDFCtor = null;
+    var html2canvasFn = null;
+    try { jsPDFCtor = window.jspdf && window.jspdf.jsPDF; } catch (e) {}
+    try { html2canvasFn = window.html2canvas; } catch (e) {}
+    if (!jsPDFCtor || !html2canvasFn) {
+      setPdfError("PDF 라이브러리를 불러오지 못했습니다. 인터넷 연결을 확인한 뒤 다시 시도해 주세요.");
+      return;
+    }
+    setPdfBusy(true);
+    setPdfError("");
+    try {
+      // 문장마다의 대화(내 것 + 팀원 것)까지 모아서 PDF에 넣는다
+      var threads = [];
+      for (var i = 0; i < sentences.length; i++) threads.push(threadFor(i));
+      // PDF용 보기를 화면 밖에 그려 캡처한다 (한국어는 캡처 방식이라 별도 글꼴 파일이 필요 없다)
+      var holder = document.createElement("div");
+      holder.setAttribute("style", "position:fixed;left:-10000px;top:0;width:794px;background:#ffffff;color:#111111;font-family:'Malgun Gothic','Apple SD Gothic Neo','Noto Sans KR',sans-serif;padding:44px;box-sizing:border-box;");
+      holder.innerHTML = buildPdfHtml({
+        nickname: nickname, expertTopic: expertTopic, homeGroup: homeGroup,
+        sentences: sentences, threads: threads, revision: revision,
+        peers: peers, commons: commons, diffs: diffs, reflection: reflection, log: log,
+      });
+      document.body.appendChild(holder);
+      var canvas = await html2canvasFn(holder, { scale: 2, backgroundColor: "#ffffff" });
+      document.body.removeChild(holder);
+      var pdf = new jsPDFCtor("p", "mm", "a4");
+      var margin = 10;
+      var imgW = 210 - margin * 2;
+      var pxPerMm = canvas.width / imgW;
+      var pageHpx = (297 - margin * 2) * pxPerMm;
+      var y = 0;
+      var page = 0;
+      while (y < canvas.height && page < 40) {
+        if (page > 0) pdf.addPage();
+        var sliceH = Math.min(pageHpx, canvas.height - y);
+        var tmp = document.createElement("canvas");
+        tmp.width = canvas.width;
+        tmp.height = Math.ceil(sliceH);
+        var tctx = tmp.getContext("2d");
+        tctx.fillStyle = "#ffffff";
+        tctx.fillRect(0, 0, tmp.width, tmp.height);
+        tctx.drawImage(canvas, 0, y, canvas.width, sliceH, 0, 0, canvas.width, sliceH);
+        pdf.addImage(tmp.toDataURL("image/jpeg", 0.92), "JPEG", margin, margin, imgW, sliceH / pxPerMm);
+        y += sliceH;
+        page += 1;
+      }
+      var today = "";
+      try {
+        var d = new Date();
+        today = d.getFullYear() + "-" + ("0" + (d.getMonth() + 1)).slice(-2) + "-" + ("0" + d.getDate()).slice(-2);
+      } catch (e) {}
+      pdf.save("직소학습지-" + (nickname || "학생") + "-" + today + ".pdf");
+      setSubmitted(true);
+      pushLog("학습지 PDF 다운로드 완료");
+    } catch (err) {
+      setPdfError("PDF 생성에 실패했습니다. 잠시 후 다시 시도해 주세요.");
+      pushLog("PDF 생성 실패");
+    }
+    setPdfBusy(false);
   };
 
   // ---------- 시작 화면 ----------
@@ -1096,7 +1206,7 @@ export default function App() {
           </div>
           <div className="space-y-4">
             <div>
-              <label className="text-xs font-semibold text-slate-600">닉네임</label>
+              <label className="text-xs font-semibold text-slate-600">닉네임 (필수 · 코멘트에 내 이름으로 표시됩니다)</label>
               <input value={nickname} onChange={function (e) { setNickname(e.target.value); }} placeholder="예: 사과나무"
                 className="mt-1 w-full border border-slate-300 rounded-md px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-400" />
             </div>
@@ -1115,9 +1225,11 @@ export default function App() {
               <input value={expertTopic} onChange={function (e) { setExpertTopic(e.target.value); }} placeholder="또는 직접 입력"
                 className="mt-2 w-full border border-slate-300 rounded-md px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-400" />
             </div>
-            <button onClick={function () { setStarted(true); pushLog((nickname || "학생") + " 시작 · 전문가 그룹: " + expertTopic); }}
-              className="w-full bg-indigo-600 text-white font-bold py-2.5 rounded-md hover:bg-indigo-700 text-sm">
-              학습 시작
+            <button
+              disabled={nickname.trim().length === 0}
+              onClick={function () { setStarted(true); pushLog(nickname + " 시작 · 전문가 그룹: " + expertTopic); }}
+              className={"w-full text-white font-bold py-2.5 rounded-md text-sm " + (nickname.trim().length === 0 ? "bg-indigo-300 cursor-not-allowed" : "bg-indigo-600 hover:bg-indigo-700")}>
+              {nickname.trim().length === 0 ? "닉네임을 입력하면 시작됩니다" : "학습 시작"}
             </button>
           </div>
         </div>
@@ -1183,7 +1295,8 @@ export default function App() {
           <DoneSummary nickname={nickname} expertTopic={expertTopic} homeGroup={homeGroup}
             sentences={sentences} comments={comments} revision={revision}
             peers={peers} commons={commons} diffs={diffs} reflection={reflection}
-            onBack={function () { setViewStep(4); }} />
+            onBack={function () { setViewStep(4); }}
+            onDownloadPdf={function () { downloadPdf(); }} />
         ) : (
           <div>
             {/* --- 단계 1: 서사 분석 --- */}
@@ -1269,32 +1382,46 @@ export default function App() {
                     </div>
                     <div className="divide-y divide-slate-100">
                       {sentences.map(function (s, idx) {
-                        const list = comments[idx] || [];
-                        const open = openSentence === idx;
+                        const thread = threadFor(idx);
+                        const open = !!openMap[idx];
+                        const draft = draftMap[idx] || { side: "주장", text: "" };
                         return (
                           <div key={idx} className="px-4 py-3">
                             <button onClick={function () { selectSentence(idx); }} className="flex items-start gap-2 text-left w-full">
                               <span className="text-[10px] font-mono text-slate-400 mt-0.5 shrink-0">{idx + 1}</span>
                               <span className="text-sm text-slate-800 flex-1">{s}</span>
-                              {list.length > 0 && <span className="text-[10px] font-bold text-indigo-600 shrink-0">✓ {list.length}</span>}
+                              {thread.length > 0 && <span className="text-[10px] font-bold text-indigo-600 shrink-0">✓ {thread.length}</span>}
                             </button>
                             {open && (
                               <div className="mt-2 pl-6 space-y-2">
-                                {list.map(function (cm, i) {
-                                  const cls = cm.side === "주장"
-                                    ? "bg-indigo-50 border-indigo-200 text-indigo-800"
-                                    : "bg-amber-50 border-amber-200 text-amber-800";
-                                  return (
-                                    <div key={i} className={"text-xs border rounded-md px-3 py-2 " + cls}>
-                                      <b>{cm.side}</b> · {cm.text}
-                                    </div>
-                                  );
-                                })}
+                                {/* 이 문장의 대화: 내 것과 팀원 것을 시간 순으로 작성란 위에 표시 (유튜브 댓글처럼) */}
+                                {thread.length === 0 ? (
+                                  <div className="text-[11px] text-slate-400">아직 코멘트가 없습니다. 첫 주장을 남겨 보세요.</div>
+                                ) : (
+                                  <div className="space-y-2">
+                                    {thread.map(function (cm, i) {
+                                      const cls = cm.side === "주장"
+                                        ? "bg-indigo-50 border-indigo-200"
+                                        : "bg-amber-50 border-amber-200";
+                                      return (
+                                        <div key={cm.id || i} className={"text-xs border rounded-md px-3 py-2 " + cls}>
+                                          <div className="flex items-center gap-1.5 flex-wrap">
+                                            <b className="text-slate-800">{cm.author || "학생"}</b>
+                                            <span className={"text-[10px] font-bold px-1.5 py-0.5 rounded " + (cm.side === "주장" ? "bg-indigo-100 text-indigo-700" : "bg-amber-100 text-amber-700")}>{cm.side}</span>
+                                            <span className="text-[10px] text-slate-400">{fmtTs(cm.ts)}</span>
+                                          </div>
+                                          <div className="text-slate-700 break-words mt-0.5">{cm.text}</div>
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+                                {/* 작성란: 문장마다 따로 있어서 다른 문장을 고르거나 다른 대화창에 써도 지워지지 않는다 */}
                                 <div className="flex gap-1.5">
                                   {["주장", "반박"].map(function (sd) {
-                                    const on = draftSide === sd;
+                                    const on = draft.side === sd;
                                     return (
-                                      <button key={sd} onClick={function () { setDraftSide(sd); }}
+                                      <button key={sd} onClick={function () { setDraftMap(function (cur) { const next = Object.assign({}, cur); next[idx] = Object.assign({}, draft, { side: sd }); return next; }); }}
                                         className={"px-2.5 py-1 rounded-md text-[11px] font-bold border " + (on
                                           ? (sd === "주장" ? "bg-indigo-600 text-white border-indigo-600" : "bg-amber-500 text-white border-amber-500")
                                           : "bg-white text-slate-500 border-slate-300")}>
@@ -1304,8 +1431,8 @@ export default function App() {
                                   })}
                                 </div>
                                 <div className="flex gap-2">
-                                  <input value={draftText} onChange={function (e) { setDraftText(e.target.value); }}
-                                    placeholder={draftSide === "주장" ? "이 문장에서 주장할 점을 쓰기" : "다른 주장에 대한 반박을 쓰기"}
+                                  <input value={draft.text} onChange={function (e) { setDraftMap(function (cur) { const next = Object.assign({}, cur); next[idx] = Object.assign({}, draft, { text: e.target.value }); return next; }); }}
+                                    placeholder={draft.side === "주장" ? "이 문장에서 주장할 점을 쓰기" : "다른 주장에 대한 반박을 쓰기"}
                                     className="flex-1 text-xs border border-slate-300 rounded-md px-2 py-1.5 focus:outline-none focus:ring-2 focus:ring-indigo-400" />
                                   <button onClick={function () { addComment(idx); }} className="text-xs font-bold bg-slate-800 text-white px-3 rounded-md hover:bg-slate-700">작성</button>
                                 </div>
@@ -1318,30 +1445,6 @@ export default function App() {
                   </div>
                 )}
 
-                {/* 팀 공유 논의 피드 */}
-                {(roomConnected || sharedComments.length > 0) && (
-                  <div className="bg-white border border-indigo-200 rounded-lg p-4">
-                    <div className="text-sm font-bold text-slate-900 mb-2">함께 논의하기 · 우리 팀의 주장·반박</div>
-                    {sharedComments.length === 0 ? (
-                      <p className="text-[11px] text-slate-500">문장을 선택해 코멘트를 달면 팀원 화면에 실시간으로 나타납니다. 팀원이 단 코멘트도 여기에 모입니다.</p>
-                    ) : (
-                      <div className="space-y-2 max-h-56 overflow-y-auto">
-                        {sharedComments.map(function (c, i) {
-                          return (
-                            <div key={i} className="flex items-start gap-2 border-b border-slate-100 pb-2 last:border-0">
-                              <span className={"text-[10px] font-bold shrink-0 px-1.5 py-0.5 rounded " + (c.side === "주장" ? "bg-emerald-50 text-emerald-700" : "bg-rose-50 text-rose-700")}>{c.side}</span>
-                              <div className="text-xs min-w-0">
-                                <span className="font-bold text-slate-700">{c.author}</span>
-                                <span className="text-slate-400"> · 문장 {c.idx + 1}</span>
-                                <div className="text-slate-600 break-words">{c.text}</div>
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                )}
               </div>
             )}
 
@@ -1464,11 +1567,12 @@ export default function App() {
                 <textarea value={reflection} onChange={function (e) { setReflection(e.target.value); }}
                   placeholder="모둠 활동을 거치며 내 생각은 어떻게 바뀌었나요?"
                   className="w-full text-sm border border-slate-300 rounded-md p-3 h-24 focus:outline-none focus:ring-2 focus:ring-indigo-400" />
-                <button onClick={submit} disabled={reflection.trim().length === 0}
-                  className={"mt-3 text-xs font-bold px-4 py-2 rounded-md " + (reflection.trim().length > 0 ? "bg-emerald-600 text-white hover:bg-emerald-700" : "bg-slate-200 text-slate-400")}>
-                  학습지 제출
+                <button onClick={function () { downloadPdf(); }} disabled={reflection.trim().length === 0 || pdfBusy}
+                  className={"mt-3 text-xs font-bold px-4 py-2 rounded-md " + ((reflection.trim().length > 0 && !pdfBusy) ? "bg-emerald-600 text-white hover:bg-emerald-700" : "bg-slate-200 text-slate-400 cursor-not-allowed")}>
+                  {pdfBusy ? "PDF 만드는 중..." : "PDF 다운로드"}
                 </button>
-                <div className="text-[11px] text-slate-400 mt-2">감상, 코멘트, 수정 서사, 공통점·차이점, 활동 기록이 함께 제출됩니다.</div>
+                {pdfError && <div className="text-[11px] text-rose-600 mt-2 bg-rose-50 border border-rose-200 rounded-md px-3 py-2">{pdfError}</div>}
+                <div className="text-[11px] text-slate-400 mt-2">누르면 감상, 문장별 코멘트 대화, 수정 서사, 공통점·차이점, 활동 기록이 모두 담긴 학습지 PDF가 자동으로 내려받아집니다.</div>
               </div>
             )}
 
@@ -1503,7 +1607,7 @@ export default function App() {
 // ---------- 제출 완료 요약 ----------
 
 function DoneSummary(props) {
-  const { nickname, expertTopic, homeGroup, sentences, comments, revision, peers, commons, diffs, reflection, onBack } = props;
+  const { nickname, expertTopic, homeGroup, sentences, comments, revision, peers, commons, diffs, reflection, onBack, onDownloadPdf } = props;
   const commentList = Object.keys(comments).map(function (k) {
     const idx = Number(k);
     return { idx: idx, list: comments[k] };
@@ -1524,7 +1628,7 @@ function DoneSummary(props) {
               <div key={x.idx} className="text-xs text-slate-700 border-l-4 border-indigo-200 pl-3 py-1 mb-1">
                 <div className="text-slate-500">문장 {x.idx + 1}: {sentences[x.idx]}</div>
                 {x.list.map(function (cm, i) {
-                  return <div key={i}>· {cm.side}: {cm.text}</div>;
+                  return <div key={i}>· {cm.author || "학생"} ({cm.side}): {cm.text}</div>;
                 })}
               </div>
             );
@@ -1546,7 +1650,95 @@ function DoneSummary(props) {
         </div>
         <div className="text-[10px] text-slate-400">동료 메모 {peers.filter(function (p) { return p.memo.trim().length > 0; }).length}/3 포함됨</div>
       </div>
-      <button onClick={onBack} className="text-xs font-bold text-slate-600 bg-white border border-slate-300 rounded-md px-4 py-2 hover:border-indigo-400">← 단계로 돌아가 수정</button>
+      <div className="flex flex-wrap gap-2">
+        <button onClick={onBack} className="text-xs font-bold text-slate-600 bg-white border border-slate-300 rounded-md px-4 py-2 hover:border-indigo-400">← 단계로 돌아가 수정</button>
+        <button onClick={onDownloadPdf} className="text-xs font-bold text-emerald-700 bg-white border border-emerald-300 rounded-md px-4 py-2 hover:border-emerald-500">PDF 다운로드</button>
+      </div>
     </div>
   );
+}
+
+// ---------- PDF 생성 보조 ----------
+
+// 사용자가 쓴 내용에 HTML 특수문자가 있어도 안전하게 표시되게 한다
+function esc(s) {
+  return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+// PDF에 담길 학습지 본문 (인쇄물 스타일). 화면 UI와 무관하게 내용 전체를 깔끔하게 담는다.
+function buildPdfHtml(p) {
+  function sec(title) {
+    return '<div style="font-size:15px;font-weight:700;border-bottom:1px solid #999;padding-bottom:4px;margin:20px 0 10px;">' + title + "</div>";
+  }
+  var h = "";
+  h += '<div style="text-align:center;border-bottom:2px solid #333;padding-bottom:12px;">';
+  h += '<div style="font-size:12px;color:#666;">직소(Jigsaw) 학습지</div>';
+  h += '<div style="font-size:22px;font-weight:700;margin:4px 0;">모둠 학습 워크플로우</div>';
+  var today = "";
+  try {
+    var d = new Date();
+    today = d.getFullYear() + "년 " + (d.getMonth() + 1) + "월 " + d.getDate() + "일";
+  } catch (e) {}
+  h += '<div style="font-size:12px;color:#333;">' + esc(p.nickname) + " · 전문가 그룹: " + esc(p.expertTopic) + " · " + esc(p.homeGroup) + " · " + today + "</div>";
+  h += "</div>";
+  // 서사
+  h += sec("1. 서사");
+  if (!p.sentences || p.sentences.length === 0) {
+    h += '<div style="font-size:12px;color:#777;">없음</div>';
+  } else {
+    h += '<div style="font-size:12.5px;line-height:1.7;">';
+    for (var i = 0; i < p.sentences.length; i++) {
+      h += "<div>" + (i + 1) + ". " + esc(p.sentences[i]) + "</div>";
+    }
+    h += "</div>";
+  }
+  // 문장별 주장·반박 대화
+  h += sec("2. 문장별 주장·반박 대화");
+  var anyTalk = false;
+  for (var t = 0; t < (p.threads || []).length; t++) {
+    var th = p.threads[t] || [];
+    if (th.length === 0) continue;
+    anyTalk = true;
+    h += '<div style="margin-bottom:10px;">';
+    h += '<div style="font-size:12px;color:#444;">문장 ' + (t + 1) + ": " + esc(p.sentences[t]) + "</div>";
+    h += '<div style="font-size:12px;color:#222;padding-left:14px;line-height:1.6;">';
+    for (var c = 0; c < th.length; c++) {
+      var cm = th[c];
+      h += "<div>· " + esc(cm.author || "학생") + " [" + esc(cm.side) + "] " + esc(cm.text) + "</div>";
+    }
+    h += "</div></div>";
+  }
+  if (!anyTalk) h += '<div style="font-size:12px;color:#777;">작성한 코멘트가 없습니다.</div>';
+  // 수정 서사
+  h += sec("3. 수정 서사");
+  h += '<div style="font-size:12.5px;line-height:1.7;white-space:pre-wrap;">' + (esc(p.revision).length > 0 ? esc(p.revision) : "없음") + "</div>";
+  // 동료 메모
+  h += sec("4. 원모둠 동료 메모");
+  if (!p.peers || p.peers.length === 0) {
+    h += '<div style="font-size:12px;color:#777;">없음</div>';
+  } else {
+    for (var m = 0; m < p.peers.length; m++) {
+      var pr = p.peers[m];
+      h += '<div style="font-size:12px;margin-bottom:6px;">동료 ' + (m + 1) + " (" + esc(pr.topic || "소주제 미입력") + "): " + esc(pr.memo || "메모 없음") + "</div>";
+    }
+  }
+  // 공통점·차이점
+  h += sec("5. 공통점·차이점");
+  h += '<div style="font-size:12.5px;line-height:1.7;">[공통점] ' + esc(p.commons) + "</div>";
+  h += '<div style="font-size:12.5px;line-height:1.7;">[차이점] ' + esc(p.diffs) + "</div>";
+  // 감상
+  h += sec("6. 마무리 감상");
+  h += '<div style="font-size:12.5px;line-height:1.7;white-space:pre-wrap;">' + (esc(p.reflection).length > 0 ? esc(p.reflection) : "없음") + "</div>";
+  // 활동 기록
+  h += sec("7. 활동 기록");
+  h += '<div style="font-size:11px;color:#555;line-height:1.6;">';
+  if (!p.log || p.log.length === 0) {
+    h += "기록 없음";
+  } else {
+    for (var l = p.log.length - 1; l >= 0; l--) {
+      h += "<div>" + esc(p.log[l].t) + " " + esc(p.log[l].msg) + "</div>";
+    }
+  }
+  h += "</div>";
+  return h;
 }
