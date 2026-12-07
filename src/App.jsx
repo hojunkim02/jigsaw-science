@@ -100,13 +100,22 @@ function loadPeerLib(callback) {
   window.document.head.appendChild(s);
 }
 
-function makeRoomCode() {
-  var chars = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
-  var code = "";
-  for (var i = 0; i < 6; i++) {
-    code += chars.charAt(Math.floor(Math.random() * chars.length));
+function roomHash(str) {
+  var h = 5381;
+  for (var i = 0; i < str.length; i++) {
+    h = ((h << 5) + h + str.charCodeAt(i)) & 0x7fffffff;
   }
-  return code;
+  return h.toString(36);
+}
+
+// 방 아이디는 "소주제 + 오늘 날짜"로 정해진다: 같은 소주제를 선택한 학생이 모두 같은 방에 모인다.
+function roomIdForTopic(topic) {
+  var day = "";
+  try {
+    var d = new Date();
+    day = "-" + d.getFullYear() + ("0" + (d.getMonth() + 1)).slice(-2) + ("0" + d.getDate()).slice(-2);
+  } catch (e) {}
+  return "jigsaw-" + roomHash((topic || "소주제") + day);
 }
 
 const STEPS = [
@@ -165,20 +174,9 @@ export default function App() {
     } catch (err2) {}
     return "";
   });
-  // 팀 실시간 연결 상태
-  const [roomCode, setRoomCode] = useState("");
+  // 팀 실시간 연결 상태 (소주제 기반 자동 방)
   const [isHost, setIsHost] = useState(false);
   const [roomConnected, setRoomConnected] = useState(false);
-  const [shareLink, setShareLink] = useState("");
-  const [invitedRoom] = useState(function () {
-    // 초대 링크(#room=코드)로 접속하면 시작하자마자 방에 자동으로 들어갑니다.
-    try {
-      var h = window.location.hash || "";
-      var m = h.match(/room=([A-Za-z0-9]+)/);
-      return m ? m[1].toUpperCase() : "";
-    } catch (e) { return ""; }
-  });
-  const autoJoinRef = useRef(false);
   const [roomMembers, setRoomMembers] = useState([]);
   const [sharedComments, setSharedComments] = useState([]);
   const [roomStatus, setRoomStatus] = useState("");
@@ -358,29 +356,22 @@ export default function App() {
     }
   };
 
-  const createRoom = function () {
-    if (roomConnected) return;
-    var code = makeRoomCode();
-    setRoomStatus("방을 만드는 중...");
+  const becomeHost = function (roomId) {
     loadPeerLib(function (ok) {
       if (!ok) {
         setRoomStatus("이 환경에서는 실시간 연결 모듈을 불러올 수 없습니다. Netlify에 배포한 뒤 사용해 주세요.");
         return;
       }
       try {
-        var peer = new window.Peer("jigsaw-h-" + code);
+        var peer = new window.Peer(roomId);
         peerRef.current = peer;
         peer.on("open", function () {
           setIsHost(true);
-          setRoomCode(code);
           setRoomConnected(true);
           setRoomStatus("");
-          var link = "";
-          try { link = window.location.origin + window.location.pathname + "#room=" + code; } catch (e2) { link = "#room=" + code; }
-          setShareLink(link);
-          sharedRef.current = { sentences: sentences.slice(), sharedComments: [], members: [{ name: nickname || "방장", topic: expertTopic }] };
+          sharedRef.current = { sentences: sentences.slice(), sharedComments: [], members: [{ name: nickname || "학생", topic: expertTopic }] };
           setRoomMembers(sharedRef.current.members.slice());
-          pushLog("팀 방 생성 · 초대 링크를 팀원에게 보내세요");
+          pushLog("소주제 방 개설 · 같은 소주제를 선택한 팀원이 자동으로 들어옵니다");
         });
         peer.on("connection", function (conn) {
           connsRef.current = connsRef.current.concat([conn]);
@@ -392,19 +383,21 @@ export default function App() {
           });
         });
         peer.on("error", function (e) {
-          setRoomStatus("방 생성 실패: " + (e && e.type ? e.type : "오류"));
+          if (e && e.type === "unavailable-id") {
+            // 누군가 이미 이 소주제 방의 방장이다: 참가자로 접속한다
+            try { peer.destroy(); } catch (e2) {}
+            connectAsMember(roomId);
+          } else {
+            setRoomStatus("방 연결 실패: " + (e && e.type ? e.type : "오류"));
+          }
         });
       } catch (e) {
-        setRoomStatus("방 생성 실패");
+        setRoomStatus("방 연결 실패");
       }
     });
   };
 
-  const joinRoom = function (code) {
-    code = (code || "").trim().toUpperCase();
-    if (roomConnected) return;
-    if (!code) { setRoomStatus("방 코드가 없습니다. 방장에게 초대 링크를 받아 주세요."); return; }
-    setRoomStatus("방에 접속하는 중...");
+  const connectAsMember = function (roomId) {
     loadPeerLib(function (ok) {
       if (!ok) {
         setRoomStatus("이 환경에서는 실시간 연결 모듈을 불러올 수 없습니다. Netlify에 배포한 뒤 사용해 주세요.");
@@ -414,31 +407,43 @@ export default function App() {
         var peer = new window.Peer();
         peerRef.current = peer;
         peer.on("open", function () {
-          var conn = peer.connect("jigsaw-h-" + code, { reliable: true });
+          var conn = peer.connect(roomId, { reliable: true });
           hostConnRef.current = conn;
           conn.on("open", function () {
-            setRoomCode(code);
-            setRoomConnected(true);
             setIsHost(false);
+            setRoomConnected(true);
             setRoomStatus("");
             try { conn.send({ type: "hello", name: nickname || "학생", topic: expertTopic }); } catch (e) {}
-            pushLog("팀 방 참가 (코드 " + code + ")");
+            pushLog("소주제 방 자동 참가");
           });
           conn.on("data", memberHandleData);
           conn.on("close", function () {
             setRoomConnected(false);
-            setRoomStatus("방장과의 연결이 끊어졌습니다.");
+            setRoomStatus("방장과의 연결이 끊어졌습니다. '다시 연결'을 누르면 자동으로 다시 맺습니다.");
           });
         });
         peer.on("error", function (e) {
           var t = e && e.type ? e.type : "";
-          if (t === "peer-unavailable") { setRoomStatus("해당 코드의 방을 찾을 수 없습니다."); }
-          else { setRoomStatus("연결 실패: " + (t || "오류")); }
+          if (t === "peer-unavailable") {
+            // 아직 이 소주제의 방이 없다: 내가 방장이 된다
+            try { peer.destroy(); } catch (e2) {}
+            becomeHost(roomId);
+          } else {
+            setRoomStatus("연결 실패: " + (t || "오류"));
+          }
         });
       } catch (e) {
         setRoomStatus("연결 실패");
       }
     });
+  };
+
+  // 학습을 시작하면 선택한 소주제의 방에 자동으로 들어간다 (방이 없으면 방장이 된다)
+  const autoRoom = function () {
+    if (roomConnected) return;
+    var roomId = roomIdForTopic(expertTopic);
+    setRoomStatus("같은 소주제(" + expertTopic + ")의 팀 방을 찾는 중...");
+    connectAsMember(roomId);
   };
 
   const leaveRoom = function () {
@@ -454,22 +459,14 @@ export default function App() {
     setRoomConnected(false);
     setRoomMembers([]);
     setSharedComments([]);
-    setRoomCode("");
-    setShareLink("");
     setRoomStatus("");
     pushLog("팀 연결 종료");
   };
 
-  const copyShareLink = function () {
-    try { navigator.clipboard.writeText(shareLink); } catch (e) {}
-    setRoomStatus("초대 링크: " + shareLink);
-  };
-
-  // 초대 링크로 접속한 학생은 시작 버튼을 누르면 방에 자동으로 들어갑니다.
+  // 학습을 시작하면 선택한 소주제의 방에 자동으로 들어간다.
   useEffect(function () {
-    if (started && invitedRoom && !autoJoinRef.current) {
-      autoJoinRef.current = true;
-      joinRoom(invitedRoom);
+    if (started) {
+      autoRoom();
     }
   }, [started]);
   const addComment = function (idx) {
@@ -518,11 +515,9 @@ export default function App() {
           <div className="text-[11px] font-bold text-indigo-600 mb-1">직소(Jigsaw) 학습지</div>
           <h1 className="text-xl font-bold text-slate-900 mb-1">모둠 학습 워크플로우</h1>
           <p className="text-sm text-slate-500 mb-6">전문가 그룹에서 서사를 분석·수정하고, 원모둠에서 동료의 서사와 비교합니다. 이름 대신 닉네임을 사용하세요.</p>
-          {invitedRoom && (
-            <div className="mb-4 bg-indigo-50 border border-indigo-200 rounded-md px-3 py-2 text-[11px] text-indigo-700">
-              방 초대 링크로 접속했습니다 (방 코드 {invitedRoom}). 학습 시작을 누르면 방에 자동으로 들어갑니다.
-            </div>
-          )}
+          <div className="bg-indigo-50 border border-indigo-200 rounded-md px-3 py-2 text-[11px] text-indigo-700 mb-6">
+            학습을 시작하면 선택한 소주제의 팀 방에 자동으로 들어갑니다. 같은 소주제를 선택한 친구들과 실시간으로 연결됩니다.
+          </div>
           <div className="space-y-4">
             <div>
               <label className="text-xs font-semibold text-slate-600">닉네임</label>
@@ -624,33 +619,21 @@ export default function App() {
                     <div className="text-sm font-bold text-slate-900">팀 실시간 연결</div>
                     {roomConnected && (
                       <span className="text-[10px] font-bold text-emerald-600 bg-emerald-50 rounded-full px-2 py-0.5">
-                        {(isHost ? "방장 · 방 코드 " : "참가 중 · ") + roomCode + " · " + roomMembers.length + "명"}
+                        {(isHost ? "방장 · " : "") + expertTopic + " · " + roomMembers.length + "명"}
                       </span>
                     )}
                   </div>
-                  <p className="text-[11px] text-slate-500 mb-3">한 명이 방을 만들고 초대 링크를 보내면, 팀원은 링크를 누르는 것만으로 방에 들어와 서사와 주장·반박 코멘트가 실시간으로 공유됩니다. 방장 화면이 기준이며, 방장이 나가면 방이 닫힙니다.</p>
-                  {!roomConnected ? (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button onClick={createRoom} className="text-xs font-bold bg-indigo-600 text-white px-3 py-2 rounded-md hover:bg-indigo-700">방 만들기</button>
-                      {invitedRoom && (
-                        <button onClick={function () { joinRoom(invitedRoom); }} className="text-xs font-bold bg-white text-slate-600 border border-slate-300 px-3 py-2 rounded-md hover:border-indigo-400">초대받은 방에 다시 접속</button>
-                      )}
-                    </div>
-                  ) : (
-                    <div className="space-y-2">
-                      <div className="flex flex-wrap items-center gap-3">
-                        <span className="text-[11px] text-slate-600">참가자: {roomMembers.map(function (m) { return m.name; }).join(", ")}</span>
-                        <button onClick={leaveRoom} className="text-[11px] font-bold text-rose-600 border border-rose-200 px-3 py-1.5 rounded-md hover:border-rose-400">연결 끊기</button>
-                      </div>
-                      {isHost && (
-                        <div className="flex flex-wrap items-center gap-2">
-                          <button onClick={copyShareLink} className="text-[11px] font-bold bg-white text-slate-600 border border-slate-300 px-3 py-1.5 rounded-md hover:border-indigo-400">초대 링크 복사</button>
-                          <span className="text-[10px] text-slate-500 break-all select-all">{shareLink}</span>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                  {roomStatus && <div className="text-[11px] text-slate-600 mt-2 break-all">{roomStatus}</div>}
+                  <p className="text-[11px] text-slate-500 mb-3">학습을 시작하면 "{expertTopic}" 팀 방에 자동으로 들어갑니다. 같은 소주제를 선택한 팀원들과 서사와 주장·반박 코멘트가 실시간으로 공유됩니다. 먼저 들어온 사람이 방장이 되고, 방장의 화면이 기준이 됩니다.</p>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <span className="text-[11px] text-slate-600">
+                      {roomConnected ? "참가자: " + roomMembers.map(function (m) { return m.name; }).join(", ") : (roomStatus || "대기 중")}
+                    </span>
+                    {roomConnected ? (
+                      <button onClick={leaveRoom} className="text-[11px] font-bold text-rose-600 border border-rose-200 px-3 py-1.5 rounded-md hover:border-rose-400">연결 끊기</button>
+                    ) : (
+                      <button onClick={autoRoom} className="text-[11px] font-bold bg-white text-slate-600 border border-slate-300 px-3 py-1.5 rounded-md hover:border-indigo-400">다시 연결</button>
+                    )}
+                  </div>
                 </div>
 
                 {sentences.length === 0 ? (
