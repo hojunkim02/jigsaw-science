@@ -1,25 +1,35 @@
 // 팀 방 중계 서버 (Netlify Function)
 //
 // 동작 방식:
-// - 학생 기기는 자기 상태(멤버)를 서버에 기록하고 2~3초 간격으로 poll 한다 (심박 겸 메시지 수신).
+// - 학생 기기는 자기 상태(멤버)를 서버에 기록하고 "롱폴링"으로 새 소식을 기다린다.
+//   poll 요청에 wait(밀리초)를 붙이면, 서버는 새 메시지·멤버 변동·코멘트가 생길 때까지
+//   기다렸다가 그 즉시 응답한다. 때문에 전달 지연이 수백 밀리초 수준(사실상 실시간)이다.
 // - 같은 소주제를 선택한 학생은 같은 방(roomId)에 자동으로 모인다.
-// - 서버는 "살아있는 멤버 목록"과 "각자에게 온 편지"를 전달할 뿐, 규칙은 클라이언트가 정한다.
-// - 방장(첫 입장자, joinTs가 가장 빠른 사람)이 방 상태를 모두에게 브로드캐스트한다.
+// - 서버는 "살아있는 멤버 목록", "각자에게 온 편지", "방의 코멘트 기록"을 전달할 뿐,
+//   규칙은 클라이언트가 정한다. 방장(첫 입장자)이 방의 서사 상태를 모두에게 뿌린다.
+// - 코멘트는 서버가 방 단위로 보관한다: 누가 새로 들어와도/새로고침해도 전체 목록이 내려가고,
+//   방장이 누구인지, 방장 기기가 켜져 있는지와 무관하게 항상 전원에게 전달된다.
 // - 저장소: Netlify Blobs(배포 환경). 라이브러리를 못 불러오면 메모리(로컬 테스트).
 //
 // 엔드포인트: https://<내사이트>.netlify.app/.netlify/functions/rooms
 //   POST join  { roomId, id, name, topic }   방 입장(또는 재접속). 첫 입장 순서는 유지된다.
-//   POST poll  { roomId, id }                심박 + 멤버 목록 + 받은 메시지 수신(읽은 것은 서버에서 지움)
-//   POST send  { roomId, id, body }          방의 모든 살아있는 멤버에게 body 브로드캐스트 (자기 자신 제외)
+//   POST poll  { roomId, id, wait }          심박 + 대기. 새 소식이 생기면 즉시, 아니면 wait 밀리초 후 응답.
+//                                            응답: members, msgs(읽은 것은 서버에서 지움), comments, hostId
+//   POST send  { roomId, id, body }          방의 모든 살아있는 멤버에게 body 브로드캐스트 (자기 자신 제외).
+//                                            body.type이 "comment"면 방 코멘트 기록에도 영구 보관된다.
 //   POST leave { roomId, id }                방 나가기 (탭 닫기 시 sendBeacon으로도 호출됨)
-//   GET                                      서버 자가진단 (저장소 상태와 메시지 송수신 점검)
+//   GET                                      서버 자가진단 (저장소 상태와 메시지·코멘트 송수신 점검)
 //
 // 메시지 저장 방식: 메시지마다 고유 키(i/방/받는사람/시각-보낸사람-번호)를 만들어 저장하고,
 // 받는 사람이 읽으면 그 키만 지운다. 동시에 보내도 키가 달라 아무 메시지도 사라지지 않는다.
+// 코멘트 기록은 c/방/시각-보낸사람-번호 키로 저장하고 읽어도 지우지 않는다(방의 공유 자료).
 
-const ALIVE_MS = 12000;          // 이 시간 동안 poll이 없으면 방에서 나간 것으로 본다
-const GC_MS = 10 * 60 * 1000;    // 10분 이상 지난 메시지·멤버 기록은 입장 시 정리된다
-const MAX_BODY = 60000;          // 메시지 본문 크기 제한(자)
+const ALIVE_MS = 20000;           // 이 시간 동안 poll이 없으면 방에서 나간 것으로 본다
+const GC_MS = 10 * 60 * 1000;     // 10분 이상 지난 멤버·편지 기록은 입장 시 정리된다
+const COMMENT_GC_MS = 120 * 60 * 1000; // 코멘트 기록은 2시간까지 남긴다 (수업 시간 내내 보존)
+const MAX_BODY = 60000;           // 메시지 본문 크기 제한(자)
+const WAIT_MAX_MS = 8000;         // 롱폴링 최대 대기 (Netlify 함수 제한 시간 10초 이내로)
+const POLL_TICK_MS = 250;         // 대기 중 새 소식을 확인하는 간격
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -31,6 +41,10 @@ const CORS = {
 
 function jsonOut(data, status) {
   return new Response(JSON.stringify(data), { status: status || 200, headers: CORS });
+}
+
+function sleep(ms) {
+  return new Promise(function (res) { setTimeout(res, ms); });
 }
 
 // ---------- 저장소: Netlify Blobs, 없으면 메모리(로컬 테스트) ----------
@@ -103,6 +117,38 @@ async function listAlive(store, roomId, now) {
   return alive;
 }
 
+// 멤버 구성이 바뀌었는지 비교할 서명 (id + 첫 입장 순서)
+function presenceSig(members) {
+  return members.map(function (m) { return m.id + ":" + (m.joinTs || 0); }).sort().join(",");
+}
+
+// 받은 편지를 모두 읽고(읽은 것은 지운다) 돌려준다
+async function drainInbox(store, roomId, id) {
+  const msgs = [];
+  const readKeys = [];
+  const ires = await store.list({ prefix: "i/" + roomId + "/" + id + "/" });
+  for (const b of ires.blobs) {
+    const v = await store.get(b.key, { type: "json" });
+    readKeys.push(b.key);
+    if (v && v.body && v.from !== id) msgs.push(v);
+  }
+  msgs.sort(function (a, b) { return (a.ts || 0) - (b.ts || 0); });
+  for (const k of readKeys) await store.delete(k);
+  return msgs;
+}
+
+// 방의 코멘트 기록 전체 (읽어도 지우지 않는다: 새로 들어온 사람도 다 본다)
+async function listComments(store, roomId) {
+  const out = [];
+  const res = await store.list({ prefix: "c/" + roomId + "/" });
+  for (const b of res.blobs) {
+    const v = await store.get(b.key, { type: "json" });
+    if (v && v.cmt) out.push(v);
+  }
+  out.sort(function (a, b) { return (a.ts || 0) - (b.ts || 0); });
+  return out;
+}
+
 // ---------- 자가진단 (GET) ----------
 
 async function selfTest() {
@@ -130,6 +176,12 @@ async function selfTest() {
     const v = await store.get(key, { type: "json" });
     out.messageReadBack = v && v.body ? v.body.hello : null; // "world"가 나와야 정상
     await store.delete(key);
+    // 코멘트 기록 왕복 점검
+    const ckey = "c/" + rid + "/" + padTs(now) + "-pa-1";
+    await store.set(ckey, JSON.stringify({ cmt: { id: "x1", text: "world" }, ts: now, from: "pa" }));
+    const clist = await listComments(store, rid);
+    out.commentRoundtrip = clist.length > 0 && clist[0].cmt ? clist[0].cmt.text : null; // "world"
+    await store.delete(ckey);
     await store.delete("m/" + rid + "/pa");
     await store.delete("m/" + rid + "/pb");
     out.selfTest = "ok";
@@ -187,6 +239,14 @@ export default async function handler(req) {
         const ts = parseInt(tail.split("-")[0], 10) || 0;
         if (now - ts > GC_MS) await store.delete(b.key);
       }
+      // 오래된 코멘트 기록 정리
+      const cres = await store.list({ prefix: "c/" + roomId + "/" });
+      for (const b of cres.blobs) {
+        const parts = b.key.split("/");
+        const tail = parts[2] || "";
+        const ts = parseInt(tail.split("-")[0], 10) || 0;
+        if (now - ts > COMMENT_GC_MS) await store.delete(b.key);
+      }
       let m = await store.get(mkey, { type: "json" });
       if (m && typeof m.ts === "number" && now - m.ts <= ALIVE_MS) {
         // 재접속: 첫 입장 순서(방장 우선권)는 그대로 유지한다
@@ -200,8 +260,9 @@ export default async function handler(req) {
       return jsonOut({ ok: true, serverNow: now });
     }
 
-    // --- 심박 + 수신 ---
+    // --- 심박 + 수신 (롱폴링: 새 소식이 생기면 즉시, 아니면 wait 밀리초 후 응답) ---
     if (op === "poll") {
+      const waitMs = typeof body.wait === "number" ? Math.max(0, Math.min(WAIT_MAX_MS, body.wait)) : 0;
       let m = await store.get(mkey, { type: "json" });
       if (!m || typeof m.ts !== "number" || now - m.ts > ALIVE_MS) {
         // 멤버 기록이 만료되었다: 클라이언트가 다시 join 하도록 알린다
@@ -209,25 +270,50 @@ export default async function handler(req) {
       }
       m.ts = now;
       await store.set(mkey, JSON.stringify(m));
-      const members = await listAlive(store, roomId, now);
-      const msgs = [];
-      const readKeys = [];
-      const ires = await store.list({ prefix: "i/" + roomId + "/" + id + "/" });
-      for (const b of ires.blobs) {
-        const v = await store.get(b.key, { type: "json" });
-        readKeys.push(b.key);
-        if (v && v.body && v.from !== id) msgs.push(v);
+      const deadline = now + waitMs;
+      let members = await listAlive(store, roomId, Date.now());
+      const sig = presenceSig(members);
+      for (;;) {
+        const msgs = await drainInbox(store, roomId, id);
+        if (msgs.length > 0) {
+          // 새 편지가 왔다: 지체 없이 즉시 돌려준다
+          members = await listAlive(store, roomId, Date.now());
+          const comments = await listComments(store, roomId);
+          return jsonOut({
+            ok: true,
+            members: members,
+            msgs: msgs,
+            comments: comments,
+            hostId: members.length > 0 ? members[0].id : null,
+            serverNow: Date.now(),
+          });
+        }
+        if (Date.now() >= deadline) {
+          const comments = await listComments(store, roomId);
+          return jsonOut({
+            ok: true,
+            members: members,
+            msgs: [],
+            comments: comments,
+            hostId: members.length > 0 ? members[0].id : null,
+            serverNow: Date.now(),
+          });
+        }
+        await sleep(POLL_TICK_MS);
+        members = await listAlive(store, roomId, Date.now());
+        if (presenceSig(members) !== sig) {
+          // 누가 들어오거나 나갔다: 멤버 목록을 즉시 갱신해 준다
+          const comments = await listComments(store, roomId);
+          return jsonOut({
+            ok: true,
+            members: members,
+            msgs: [],
+            comments: comments,
+            hostId: members.length > 0 ? members[0].id : null,
+            serverNow: Date.now(),
+          });
+        }
       }
-      msgs.sort(function (a, b) { return (a.ts || 0) - (b.ts || 0); });
-      // 읽은 편지는 지운다 (메시지마다 키가 달라, 동시에 도착한 새 편지는 지워지지 않는다)
-      for (const k of readKeys) await store.delete(k);
-      return jsonOut({
-        ok: true,
-        members: members,
-        msgs: msgs,
-        hostId: members.length > 0 ? members[0].id : null,
-        serverNow: now,
-      });
     }
 
     // --- 브로드캐스트 ---
@@ -247,6 +333,11 @@ export default async function handler(req) {
         const key = "i/" + roomId + "/" + mm.id + "/" + padTs(now) + "-" + id + "-" + seqText;
         await store.set(key, JSON.stringify({ from: id, ts: now, body: payload }));
         n += 1;
+      }
+      // 코멘트는 방 기록에도 영구 보관한다 (방장 중계 없이 전원·후입장자에게 전달)
+      if (payload.type === "comment" && payload.comment) {
+        const ckey = "c/" + roomId + "/" + padTs(now) + "-" + id + "-" + seqText;
+        await store.set(ckey, JSON.stringify({ cmt: payload.comment, ts: now, from: id }));
       }
       return jsonOut({ ok: true, n: n, serverNow: now });
     }

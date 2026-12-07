@@ -196,9 +196,10 @@ export default function App() {
   const relayBackoffRef = useRef(0);
   const relaySeqRef = useRef(0);
   const lastSeqRef = useRef({});          // 보낸 사람별로 이미 적용한 메시지 번호
+  const pendingCommentsRef = useRef([]);  // 방금 보내서 아직 서버 목록에 올라오지 않은 내 코멘트
   const hostIdRef = useRef("");
   const lastHostStateRef = useRef(0);     // 방장이 마지막으로 상태를 뿌린 시각
-  const lastActivityRef = useRef(0);      // 마지막으로 메시지를 주고받은 시각 (빠른 폴링 전환용)
+  const lastActivityRef = useRef(0);      // 마지막으로 메시지를 주고받은 시각
   const presenceCountRef = useRef(-1);
   const isHostRef = useRef(false);
   const roomConnectedRef = useRef(false);
@@ -369,7 +370,7 @@ export default function App() {
   // 방장: 방 상태 전체를 모두에게 뿌린다 (완전 상태 동기화라 한 번 받으면 모두 같아진다)
   const hostSendState = function () {
     if (!relayActiveRef.current || !isHostRef.current) return;
-    relayBroadcast({ type: "state", state: sharedRef.current });
+    relayBroadcast({ type: "state", state: { sentences: sharedRef.current.sentences, members: sharedRef.current.members } });
     lastHostStateRef.current = Date.now();
   };
 
@@ -395,12 +396,15 @@ export default function App() {
     try { relayPost("send", { body: b }).catch(function () {}); } catch (e) {}
   };
 
-  // 방장이 뿌린 완전 상태를 내 화면에 적용한다
+  // 방장이 뿌린 서사 상태를 내 화면에 적용한다 (코멘트는 서버가 따로 내려주므로 여기서 다루지 않는다)
   const applyHostState = function (state) {
-    sharedRef.current = state;
-    setRoomMembers((state.members || []).slice());
-    setSharedComments((state.sharedComments || []).slice());
-    var hostSentences = state.sentences || [];
+    sharedRef.current = {
+      sentences: (state && state.sentences) || [],
+      members: (state && state.members) || [],
+      sharedComments: sharedRef.current.sharedComments,
+    };
+    setRoomMembers(((state && state.members) || []).slice());
+    var hostSentences = (state && state.sentences) || [];
     if (hostSentences.length > 0) {
       var key = hostSentences.join("\n");
       if (key !== syncKeyRef.current) {
@@ -426,6 +430,28 @@ export default function App() {
     pushLog("팀원 '" + by + "'의 서사를 받아 문장 " + ss.length + "개 동기화");
   };
 
+  // 서버가 보관 중인 방 전체 코멘트 목록을 내 화면에 적용한다
+  // (방장 중계가 아니라 서버가 방 단위로 내려주므로, 방장 기기 상태와 무관하게 항상 전원이 같은 목록을 본다)
+  const applyRoomComments = function (list) {
+    var seen = {};
+    var out = [];
+    (list || []).forEach(function (c) {
+      var cc = c && c.cmt ? c.cmt : c;
+      if (!cc || seen[cc.id]) return;
+      seen[cc.id] = true;
+      if (typeof cc.ts !== "number") { cc.ts = (c && c.ts) || 0; }
+      out.push(cc);
+    });
+    out.sort(function (a, b) { return (a.ts || 0) - (b.ts || 0); });
+    // 방금 보내서 아직 서버 목록에 반영되지 않은 내 코멘트는 화면에서 사라지지 않게 살린다
+    var keep = [];
+    pendingCommentsRef.current.forEach(function (p) {
+      if (!seen[p.id] && Date.now() - (p.ts || 0) < 20000) { keep.push(p); out.push(p); }
+    });
+    pendingCommentsRef.current = keep;
+    setSharedComments(out);
+  };
+
   // poll로 받은 메시지들을 순서대로 적용한다 (같은 메시지는 두 번 적용하지 않는다)
   const applyMsgs = function (msgs) {
     if (!msgs || msgs.length === 0) return;
@@ -440,13 +466,6 @@ export default function App() {
       if (b.type === "state" && b.state) {
         // 현재 방장이 뿌린 상태만 적용한다 (방장이 바뀌는 순간의 옛 상태는 무시)
         if (!hostIdRef.current || m.from === hostIdRef.current) { applyHostState(b.state); }
-      } else if (b.type === "comment") {
-        // 방장만 코멘트를 모아 다시 상태로 뿌린다
-        if (isHostRef.current) {
-          sharedRef.current.sharedComments = (sharedRef.current.sharedComments || []).concat([b.comment]);
-          setSharedComments(sharedRef.current.sharedComments.slice());
-          hostSendState();
-        }
       } else if (b.type === "narrative") {
         if (b.sentences && b.sentences.length > 0) {
           applyNarrative(b.text, b.sentences, b.by || "학생");
@@ -488,10 +507,11 @@ export default function App() {
     }
   };
 
-  // 폴링 한 번: 심박을 보내고, 멤버 목록과 새 메시지를 받아 적용한다
+  // 폴링 한 번: 심박을 보내고 기다린다. 서버는 새 소식(메시지·코멘트·멤버 변동)이 생기면 즉시,
+  // 아니면 최대 8초 후에 응답한다. 덕분에 요청 수는 줄고 전달 속도는 실시간에 가깝다.
   const pollOnce = function (gen) {
     if (!relayActiveRef.current || relayGenRef.current !== gen) return;
-    relayPost("poll", {}).then(function (r) {
+    relayPost("poll", { wait: 8000 }).then(function (r) {
       if (!relayActiveRef.current || relayGenRef.current !== gen) return;
       if (r && r.rejoin) {
         // 심박이 한참 끊겨 내 기록이 만료되었다: 다시 입장한다
@@ -509,6 +529,7 @@ export default function App() {
       }
       applyPresence((r && r.members) || []);
       applyMsgs((r && r.msgs) || []);
+      if (r && r.comments) { applyRoomComments(r.comments); }
       if (isHostRef.current && Date.now() - lastHostStateRef.current > 15000) {
         hostSendState();
       }
@@ -529,9 +550,9 @@ export default function App() {
     });
   };
 
-  // 다음 폴링 예약: 방이 조용하면 2.5초, 활동이 있으면 1.2초 간격으로 빨라진다
+  // 다음 폴링 예약: 요청 간 간격만 짧게 둔다 (실제 대기는 서버가 롱폴링으로 처리)
   const scheduleNext = function (gen, forceDelay) {
-    var delay = forceDelay || ((Date.now() - lastActivityRef.current < 8000) ? 1200 : 2500);
+    var delay = forceDelay || 250;
     setTimeout(function () { pollOnce(gen); }, delay);
   };
 
@@ -544,10 +565,11 @@ export default function App() {
     roomIdRef.current = roomId;
     if (!relayIdRef.current) {
       try {
-        var pid = window.localStorage.getItem("jigsawPid");
+        // 탭마다 고유 아이디: 같은 브라우저에서 두 창을 띄워 테스트해도 서로 다른 팀원으로 인식된다
+        var pid = window.sessionStorage.getItem("jigsawPid");
         if (!pid) {
           pid = "p" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-          window.localStorage.setItem("jigsawPid", pid);
+          window.sessionStorage.setItem("jigsawPid", pid);
         }
         relayIdRef.current = pid;
       } catch (e) {
@@ -599,6 +621,7 @@ export default function App() {
     sharedRef.current = { sentences: [], sharedComments: [], members: [] };
     syncKeyRef.current = "";
     lastSeqRef.current = {};
+    pendingCommentsRef.current = [];
     hostIdRef.current = "";
     presenceCountRef.current = -1;
     isHostRef.current = false;
@@ -645,7 +668,7 @@ export default function App() {
   }, []);
   const addComment = function (idx) {
     if (!draftText.trim()) return;
-    const cmt = { idx: idx, side: draftSide, text: draftText, author: nickname || "학생" };
+    const cmt = { id: "c" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7), idx: idx, side: draftSide, text: draftText, author: nickname || "학생", ts: Date.now() };
     setComments(function (prev) {
       const next = Object.assign({}, prev);
       const list = (next[idx] || []).concat([{ side: draftSide, text: draftText }]);
@@ -653,13 +676,10 @@ export default function App() {
       return next;
     });
     if (roomConnected) {
-      if (isHost) {
-        sharedRef.current.sharedComments = sharedRef.current.sharedComments.concat([cmt]);
-        setSharedComments(sharedRef.current.sharedComments.slice());
-        hostSendState();
-      } else {
-        relayBroadcast({ type: "comment", comment: cmt });
-      }
+      // 내 화면에는 즉시 올리고, 서버가 방 기록으로 보관해 전원에게 (롱폴링으로 즉시) 전달한다
+      pendingCommentsRef.current = pendingCommentsRef.current.concat([cmt]);
+      setSharedComments(function (cur) { return cur.concat([cmt]); });
+      relayBroadcast({ type: "comment", comment: cmt });
     }
     pushLog("문장 " + (idx + 1) + "에 " + draftSide + " 코멘트 작성");
     setDraftText("");
@@ -797,7 +817,7 @@ export default function App() {
                       </span>
                     )}
                   </div>
-                  <p className="text-[11px] text-slate-500 mb-3">학습을 시작하면 "{expertTopic}" 팀 방에 자동으로 들어갑니다. 같은 소주제를 선택한 팀원들과 서사와 주장·반박 코멘트가 자동으로 공유됩니다 (몇 초 안에 반영). 방에서 누군가 AI 서사를 생성하면 다른 팀원은 그동안 생성을 할 수 없고, 완료된 서사는 모두에게 자동 공유됩니다. 연결이 끊기면 자동으로 다시 이어 붙습니다.</p>
+                  <p className="text-[11px] text-slate-500 mb-3">학습을 시작하면 "{expertTopic}" 팀 방에 자동으로 들어갑니다. 같은 소주제를 선택한 팀원들과 서사와 주장·반박 코멘트가 자동으로 공유됩니다 (거의 실시간, 보통 1초 안에 반영). 방에서 누군가 AI 서사를 생성하면 다른 팀원은 그동안 생성을 할 수 없고, 완료된 서사는 모두에게 자동 공유됩니다. 연결이 끊기면 자동으로 다시 이어 붙습니다.</p>
                   <div className="flex flex-wrap items-center gap-3">
                     <span className="text-[11px] text-slate-600">
                       {roomConnected ? "참가자: " + roomMembers.map(function (m) { return m.name; }).join(", ") : (roomStatus || "대기 중")}
