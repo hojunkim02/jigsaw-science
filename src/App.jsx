@@ -4,9 +4,10 @@ import React, { useState, useEffect, useMemo, useRef } from "react";
 // ---------- AI 서사 생성 API 설정 ----------
 // AI API 서버는 브라우저에서 직접 호출하면 CORS로 차단되므로 프록시를 거칩니다.
 // 배포된 사이트에서는 같은 주소의 프록시 함수가 자동으로 사용됩니다(별도 설정 불필요).
-// API 키는 프록시(netlify/functions/chat.mjs)의 환경변수로만 관리합니다. 클라이언트에는 키가 없습니다.
+// 사용 모델: GLM 5.3 Flash (Mistral La Plateforme가 호스팅하는 Z.ai 모델, zai-glm-5-3-flash).
+// API 키는 프록시(netlify/functions/chat.mjs)의 환경변수(MISTRAL_API_KEY)로만 관리합니다. 클라이언트에는 키가 없습니다.
 
-const MISTRAL_MODEL = "mistral-small-latest";
+const AI_MODEL = "zai-glm-5-3-flash";
 
 async function inflateBytes(bytes) {
   const ds = new DecompressionStream("deflate");
@@ -59,7 +60,7 @@ async function callMistralGenerate(endpoint, topic, material) {
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
-      model: MISTRAL_MODEL,
+      model: AI_MODEL,
       messages: [
         { role: "system", content: sys },
         { role: "user", content: user },
