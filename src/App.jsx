@@ -847,6 +847,19 @@ export default function App() {
             {/* --- 단계 4: 서사 비교 --- */}
             {viewStep === 4 && (
               <div className="space-y-4">
+                <div className="bg-indigo-50 border border-indigo-200 rounded-lg p-4">
+                  <div className="flex items-center justify-between mb-2">
+                    <div className="text-sm font-bold text-slate-900">{(revision.trim().length > 0) ? "내 수정 서사" : "내 서사 (아직 수정 전)"}</div>
+                    <div className="text-[11px] text-indigo-600 font-semibold">동료들에게 이 내용을 말해 주세요</div>
+                  </div>
+                  {(revision.trim().length > 0) ? (
+                    <div className="text-xs text-slate-700 bg-white border border-indigo-100 rounded-md p-3 whitespace-pre-wrap">{revision}</div>
+                  ) : (rawText.trim().length > 0) ? (
+                    <div className="text-xs text-slate-700 bg-white border border-indigo-100 rounded-md p-3 whitespace-pre-wrap">{rawText}</div>
+                  ) : (
+                    <div className="text-xs text-slate-400">아직 서사가 없습니다. 1단계에서 서사를 확보하면 여기에 표시됩니다.</div>
+                  )}
+                </div>
                 {peers.map(function (p, i) {
                   return (
                     <div key={p.key} className="bg-white border border-slate-200 rounded-lg overflow-hidden">
