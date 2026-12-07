@@ -101,27 +101,9 @@ async function callMistralGenerate(endpoint, topic, material) {
   return out;
 }
 
-// ---------- 팀 실시간 연결 (클라이언트 간 직접 통신, WebRTC DataChannel) ----------
-// 연결 성립에만 공용 시그널링 서버를 이용하고, 이후 모든 데이터는 클라이언트끼리 직접 주고받습니다.
-
-const PEER_SCRIPT_URL = "https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js";
-
-function loadPeerLib(callback) {
-  if (typeof window === "undefined" || !window.document) { callback(false); return; }
-  if (window.Peer) { callback(true); return; }
-  var existing = window.document.getElementById("peerjs-lib");
-  if (existing) {
-    existing.addEventListener("load", function () { callback(!!window.Peer); });
-    existing.addEventListener("error", function () { callback(false); });
-    return;
-  }
-  var s = window.document.createElement("script");
-  s.id = "peerjs-lib";
-  s.src = PEER_SCRIPT_URL;
-  s.onload = function () { callback(!!window.Peer); };
-  s.onerror = function () { callback(false); };
-  window.document.head.appendChild(s);
-}
+// ---------- 팀 실시간 연결 (여러분의 Netlify 함수가 중계) ----------
+// 모든 학생은 서버에 자기 상태를 기록하고 짧은 간격으로 폴링한다.
+// 방장(첫 입장자)이 방 상태를 모두에게 뿌린다. 별도의 설정·입장 코드는 필요 없다.
 
 function roomHash(str) {
   var h = 5381;
@@ -201,20 +183,42 @@ export default function App() {
     } catch (err2) {}
     return "";
   });
-  // 팀 실시간 연결 상태 (소주제 기반 자동 방)
+  // 팀 실시간 연결 상태 (소주제 기반 자동 방 · 서버 중계)
   const [isHost, setIsHost] = useState(false);
   const [roomConnected, setRoomConnected] = useState(false);
   const [roomMembers, setRoomMembers] = useState([]);
   const [sharedComments, setSharedComments] = useState([]);
   const [roomStatus, setRoomStatus] = useState("");
-  const peerRef = useRef(null);
-  const roomRetryRef = useRef(0);
   const roomIdRef = useRef("");
-  const connNameMapRef = useRef({});
-  const connsRef = useRef([]);
-  const hostConnRef = useRef(null);
+  const relayIdRef = useRef("");
+  const relayActiveRef = useRef(false);
+  const relayGenRef = useRef(0);
+  const relayBackoffRef = useRef(0);
+  const relaySeqRef = useRef(0);
+  const lastSeqRef = useRef({});          // 보낸 사람별로 이미 적용한 메시지 번호
+  const hostIdRef = useRef("");
+  const lastHostStateRef = useRef(0);     // 방장이 마지막으로 상태를 뿌린 시각
+  const lastActivityRef = useRef(0);      // 마지막으로 메시지를 주고받은 시각 (빠른 폴링 전환용)
+  const presenceCountRef = useRef(-1);
+  const isHostRef = useRef(false);
+  const roomConnectedRef = useRef(false);
+  const sentencesRef = useRef([]);
   const sharedRef = useRef({ sentences: [], sharedComments: [], members: [] });
   const syncKeyRef = useRef("");
+  // 팀 방 중계 서버 주소: 배포된 사이트에서는 같은 주소의 함수를 자동으로 사용한다
+  const relayEndpoint = (function () {
+    try {
+      var saved = window.localStorage.getItem("jigsawRelayEndpoint");
+      if (saved) return saved;
+    } catch (err) {}
+    try {
+      var h = window.location.hostname;
+      if (h && h !== "localhost" && h.indexOf("127.0.0.1") === -1) {
+        return window.location.origin + "/.netlify/functions/rooms";
+      }
+    } catch (err2) {}
+    return "";
+  })();
 
   // 단계 2: 수정 서사
   const [revision, setRevision] = useState("");
@@ -276,7 +280,7 @@ export default function App() {
     setOpenSentence(null);
     if (isHost && roomConnected) {
       sharedRef.current.sentences = ss;
-      hostBroadcastState();
+      hostSendState();
     }
     pushLog("서사를 문장 단위로 나눔 (" + ss.length + "문장)");
   };
@@ -310,14 +314,11 @@ export default function App() {
   // 방 전체에 "서사 생성 중" 잠금 상태를 알린다 (이중 생성 방지)
   const broadcastBusy = function (on) {
     if (!roomConnected) return;
-    var msg = { type: "ai-loading", on: !!on, by: nickname || "학생" };
     if (isHost) {
       setAiBusy(!!on);
       setAiBusyBy(on ? (nickname || "학생") : "");
-      connsRef.current.forEach(function (c) { try { c.send(msg); } catch (e) {} });
-    } else if (hostConnRef.current) {
-      try { hostConnRef.current.send(msg); } catch (e) {}
     }
+    relayBroadcast({ type: "ai-loading", on: !!on, by: nickname || "학생" });
   };
 
   const generateWithAI = async function () {
@@ -343,10 +344,10 @@ export default function App() {
       if (roomConnected) {
         if (isHost) {
           sharedRef.current.sentences = ss;
-          hostBroadcastState();
-        } else if (hostConnRef.current) {
+          hostSendState();
+        } else {
           // 참가자가 만든 서사도 방장을 거쳐 모두에게 공유된다
-          try { hostConnRef.current.send({ type: "narrative", text: out, sentences: ss, by: nickname || "학생" }); } catch (e) {}
+          relayBroadcast({ type: "narrative", text: out, sentences: ss, by: nickname || "학생" });
         }
       }
       pushLog("AI 서사 생성 완료 (" + ss.length + "문장)");
@@ -364,301 +365,244 @@ export default function App() {
     broadcastBusy(false);
   };
 
-  // ---------- 팀 실시간 액션 (방장: 중계 허브, 참가자: 방장과 직접 연결) ----------
-  const hostBroadcastState = function () {
-    var msg = { type: "state", state: sharedRef.current };
-    connsRef.current.forEach(function (c) {
-      try { c.send(msg); } catch (e) {}
+  // ---------- 팀 실시간 액션 (서버 중계 방식) ----------
+  // 방장: 방 상태 전체를 모두에게 뿌린다 (완전 상태 동기화라 한 번 받으면 모두 같아진다)
+  const hostSendState = function () {
+    if (!relayActiveRef.current || !isHostRef.current) return;
+    relayBroadcast({ type: "state", state: sharedRef.current });
+    lastHostStateRef.current = Date.now();
+  };
+
+  // 서버에 요청 하나를 보낸다 (join/poll/send/leave)
+  const relayPost = function (op, extra) {
+    var payload = Object.assign({ op: op, roomId: roomIdRef.current, id: relayIdRef.current }, extra || {});
+    return fetch(relayEndpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    }).then(function (res) {
+      if (!res.ok) { throw new Error("HTTP " + res.status); }
+      return res.json();
     });
   };
 
-  const hostRemoveConn = function (conn) {
-    connsRef.current = connsRef.current.filter(function (c) { return c !== conn; });
-    var name = connNameMapRef.current[conn.id];
-    if (name) {
-      delete connNameMapRef.current[conn.id];
-      sharedRef.current.members = sharedRef.current.members.filter(function (m) { return m.name !== name; });
-      setRoomMembers(sharedRef.current.members.slice());
-      // 끊긴 팀원이 서사 생성 중이었을 수 있으니 잠금을 푼다
-      setAiBusy(false);
-      setAiBusyBy("");
-      var unlock = { type: "ai-loading", on: false, by: "" };
-      connsRef.current.forEach(function (c) { try { c.send(unlock); } catch (e) {} });
-      pushLog("팀원 '" + name + "' 연결 종료");
-    }
-    hostBroadcastState();
+  // 방의 모든 팀원에게 메시지를 뿌린다 (서버가 자기 자신 제외 각자의 편지함에 넣어 준다)
+  const relayBroadcast = function (body) {
+    if (!relayActiveRef.current) return;
+    relaySeqRef.current += 1;
+    var b = Object.assign({}, body, { seq: Date.now() * 1000 + (relaySeqRef.current % 1000) });
+    lastActivityRef.current = Date.now();
+    try { relayPost("send", { body: b }).catch(function () {}); } catch (e) {}
   };
 
-  const hostHandleData = function (d, conn) {
-    if (!d || !d.type) return;
-    if (d.type === "hello") {
-      if (conn) { connNameMapRef.current[conn.id] = d.name; }
-      sharedRef.current.members = sharedRef.current.members.concat([{ name: d.name, topic: d.topic }]);
-      setRoomMembers(sharedRef.current.members.slice());
-      hostBroadcastState();
-      pushLog("팀원 '" + d.name + "' 방 참가");
-    } else if (d.type === "comment") {
-      sharedRef.current.sharedComments = sharedRef.current.sharedComments.concat([d.comment]);
-      setSharedComments(sharedRef.current.sharedComments.slice());
-      hostBroadcastState();
-    } else if (d.type === "narrative") {
-      // 참가자가 생성한 서사도 방 전체에 공유한다
-      if (d.sentences && d.sentences.length > 0) {
-        sharedRef.current.sentences = d.sentences;
-        var key = d.sentences.join("\n");
-        if (key !== syncKeyRef.current) {
-          syncKeyRef.current = key;
-          setSentences(d.sentences.slice());
-          setRawText(d.text || d.sentences.join(" "));
-          setComments({});
-          setOpenSentence(null);
-          pushLog("팀원 '" + (d.by || "학생") + "'의 서사를 받아 문장 " + d.sentences.length + "개 동기화");
-        }
-        hostBroadcastState();
+  // 방장이 뿌린 완전 상태를 내 화면에 적용한다
+  const applyHostState = function (state) {
+    sharedRef.current = state;
+    setRoomMembers((state.members || []).slice());
+    setSharedComments((state.sharedComments || []).slice());
+    var hostSentences = state.sentences || [];
+    if (hostSentences.length > 0) {
+      var key = hostSentences.join("\n");
+      if (key !== syncKeyRef.current) {
+        syncKeyRef.current = key;
+        setSentences(hostSentences.slice());
+        setRawText(hostSentences.join(" "));
+        setComments({});
+        setOpenSentence(null);
+        pushLog("방의 서사를 받아 문장 " + hostSentences.length + "개 동기화");
       }
-    } else if (d.type === "ai-loading") {
-      setAiBusy(!!d.on);
-      setAiBusyBy(d.on ? (d.by || "") : "");
-      // 보낸 사람 외의 모든 팀원에게 전달한다
-      connsRef.current.forEach(function (c) {
-        if (conn && c === conn) return;
-        try { c.send({ type: "ai-loading", on: !!d.on, by: d.by }); } catch (e) {}
-      });
     }
   };
 
-  const memberHandleData = function (d) {
-    if (!d || !d.type) return;
-    if (d.type === "state" && d.state) {
-      sharedRef.current = d.state;
-      setRoomMembers((d.state.members || []).slice());
-      setSharedComments((d.state.sharedComments || []).slice());
-      var hostSentences = d.state.sentences || [];
-      if (hostSentences.length > 0) {
-        var key = hostSentences.join("\n");
-        if (key !== syncKeyRef.current) {
-          syncKeyRef.current = key;
-          setSentences(hostSentences.slice());
-          setRawText(hostSentences.join(" "));
-          setComments({});
-          setOpenSentence(null);
-          pushLog("방의 서사를 받아 문장 " + hostSentences.length + "개 동기화");
+  // 팀원의 서사를 내 화면에 적용한다 (문장이 바뀔 때만)
+  const applyNarrative = function (text, ss, by) {
+    var key = ss.join("\n");
+    if (key === syncKeyRef.current) return;
+    syncKeyRef.current = key;
+    setSentences(ss.slice());
+    setRawText(text || ss.join(" "));
+    setComments({});
+    setOpenSentence(null);
+    pushLog("팀원 '" + by + "'의 서사를 받아 문장 " + ss.length + "개 동기화");
+  };
+
+  // poll로 받은 메시지들을 순서대로 적용한다 (같은 메시지는 두 번 적용하지 않는다)
+  const applyMsgs = function (msgs) {
+    if (!msgs || msgs.length === 0) return;
+    var got = false;
+    msgs.forEach(function (m) {
+      if (!m || !m.from || !m.body || !m.body.type) return;
+      var last = lastSeqRef.current[m.from];
+      if (typeof last === "number" && typeof m.body.seq === "number" && m.body.seq <= last) return;
+      if (typeof m.body.seq === "number") { lastSeqRef.current[m.from] = m.body.seq; }
+      var b = m.body;
+      got = true;
+      if (b.type === "state" && b.state) {
+        // 현재 방장이 뿌린 상태만 적용한다 (방장이 바뀌는 순간의 옛 상태는 무시)
+        if (!hostIdRef.current || m.from === hostIdRef.current) { applyHostState(b.state); }
+      } else if (b.type === "comment") {
+        // 방장만 코멘트를 모아 다시 상태로 뿌린다
+        if (isHostRef.current) {
+          sharedRef.current.sharedComments = (sharedRef.current.sharedComments || []).concat([b.comment]);
+          setSharedComments(sharedRef.current.sharedComments.slice());
+          hostSendState();
         }
+      } else if (b.type === "narrative") {
+        if (b.sentences && b.sentences.length > 0) {
+          applyNarrative(b.text, b.sentences, b.by || "학생");
+          if (isHostRef.current) {
+            sharedRef.current.sentences = b.sentences;
+            hostSendState();
+          }
+        }
+      } else if (b.type === "ai-loading") {
+        setAiBusy(!!b.on);
+        setAiBusyBy(b.on ? (b.by || "") : "");
       }
-    } else if (d.type === "ai-loading") {
-      setAiBusy(!!d.on);
-      setAiBusyBy(d.on ? (d.by || "") : "");
+    });
+    if (got) { lastActivityRef.current = Date.now(); }
+  };
+
+  // 멤버 목록 갱신: 방장(첫 입장자)이 누구인지 정하고, 필요하면 상태를 다시 뿌린다
+  const applyPresence = function (members) {
+    var prevCount = presenceCountRef.current;
+    presenceCountRef.current = members.length;
+    setRoomMembers(members.map(function (m) { return { name: m.name, topic: m.topic }; }));
+    if (members.length === 0) return;
+    var nowHost = members[0].id === relayIdRef.current;
+    var wasHost = isHostRef.current;
+    if (nowHost !== wasHost) {
+      isHostRef.current = nowHost;
+      setIsHost(nowHost);
+      if (nowHost) { pushLog("같은 소주제 방의 방장입니다 (첫 입장자) · 방 상태를 모두에게 공유"); }
+    }
+    if (nowHost && (nowHost !== wasHost || members.length !== prevCount)) {
+      // 방장이 되었거나 멤버 구성이 바뀌었다: 완전 상태를 다시 뿌린다
+      var cur = sharedRef.current;
+      sharedRef.current = {
+        sentences: (cur.sentences && cur.sentences.length > 0) ? cur.sentences : sentencesRef.current.slice(),
+        sharedComments: (cur.sharedComments || []).slice(),
+        members: members.map(function (m) { return { name: m.name, topic: m.topic }; }),
+      };
+      hostSendState();
     }
   };
 
-  // 방 연결 실패 시 자동 재시도 (최대 3회). 2번째부터는 방장 역할도 번갈아 시도해 유령 방이나 늦은 방장에 대비한다.
-  const roomRetry = function (reason) {
-    // 이전 시도에서 남은 연결을 먼저 정리한다 (공유된 방 상태는 그대로 둔다)
-    try { if (hostConnRef.current) { hostConnRef.current.close(); } } catch (e) {}
-    connsRef.current.forEach(function (c) { try { c.close(); } catch (e) {} });
-    try { if (peerRef.current) { peerRef.current.destroy(); } } catch (e) {}
-    connsRef.current = [];
-    connNameMapRef.current = {};
-    hostConnRef.current = null;
-    peerRef.current = null;
-    setRoomConnected(false);
-    roomRetryRef.current += 1;
-    if (roomRetryRef.current > 3) {
-      roomRetryRef.current = 0;
-      setRoomStatus(reason + " 자동 재시도에도 연결하지 못했습니다. '다시 연결' 버튼을 눌러 주세요.");
+  // 폴링 한 번: 심박을 보내고, 멤버 목록과 새 메시지를 받아 적용한다
+  const pollOnce = function (gen) {
+    if (!relayActiveRef.current || relayGenRef.current !== gen) return;
+    relayPost("poll", {}).then(function (r) {
+      if (!relayActiveRef.current || relayGenRef.current !== gen) return;
+      if (r && r.rejoin) {
+        // 심박이 한참 끊겨 내 기록이 만료되었다: 다시 입장한다
+        relayGenRef.current += 1;
+        relayJoin(roomIdRef.current);
+        return;
+      }
+      relayBackoffRef.current = 0;
+      hostIdRef.current = (r && r.hostId) || "";
+      if (!roomConnectedRef.current) {
+        roomConnectedRef.current = true;
+        setRoomConnected(true);
+        setRoomStatus("");
+        pushLog("소주제 방 연결됨 · 같은 소주제 팀원과 자동으로 동기화");
+      }
+      applyPresence((r && r.members) || []);
+      applyMsgs((r && r.msgs) || []);
+      if (isHostRef.current && Date.now() - lastHostStateRef.current > 15000) {
+        hostSendState();
+      }
+      scheduleNext(gen, 0);
+    }).catch(function () {
+      if (!relayActiveRef.current || relayGenRef.current !== gen) return;
+      relayBackoffRef.current += 1;
+      if (relayBackoffRef.current > 5) {
+        // 끊긴 채로 오래 지나도 포기하지 않고 계속 시도한다 (네트워크가 돌아오면 자동 회복)
+        roomConnectedRef.current = false;
+        setRoomConnected(false);
+        setRoomStatus("서버와 연결이 끊겼습니다. 연결이 돌아오면 자동으로 다시 붙습니다...");
+        scheduleNext(gen, 8000);
+        return;
+      }
+      setRoomStatus("연결이 불안정해 자동으로 다시 시도합니다 (" + relayBackoffRef.current + "/5)...");
+      scheduleNext(gen, 1000 * relayBackoffRef.current);
+    });
+  };
+
+  // 다음 폴링 예약: 방이 조용하면 2.5초, 활동이 있으면 1.2초 간격으로 빨라진다
+  const scheduleNext = function (gen, forceDelay) {
+    var delay = forceDelay || ((Date.now() - lastActivityRef.current < 8000) ? 1200 : 2500);
+    setTimeout(function () { pollOnce(gen); }, delay);
+  };
+
+  // 방에 입장한다 (재접속이면 첫 입장 순서는 그대로 유지된다)
+  const relayJoin = function (roomId) {
+    if (!relayEndpoint) {
+      setRoomStatus("배포된 사이트 주소로 접속하면 팀 연결이 자동으로 켜집니다.");
       return;
     }
-    setRoomStatus(reason + " 자동으로 다시 시도합니다 (" + roomRetryRef.current + "/3)...");
-    pushLog("방 연결 재시도: " + reason);
-    var useHost = roomRetryRef.current >= 2;
-    setTimeout(function () {
-      if (useHost) { becomeHost(roomIdRef.current); } else { connectAsMember(roomIdRef.current); }
-    }, 1500);
-  };
-
-  const becomeHost = function (roomId) {
-    loadPeerLib(function (ok) {
-      if (!ok) {
-        setRoomStatus("이 환경에서는 실시간 연결 모듈을 불러올 수 없습니다. Netlify에 배포한 뒤 사용해 주세요.");
-        return;
-      }
-      var opened = false;
-      var peer = null;
-      try {
-        peer = new window.Peer(roomId);
-        peerRef.current = peer;
-        var watchdog = setTimeout(function () {
-          if (!opened) {
-            try { peer.destroy(); } catch (e2) {}
-            roomRetry("방 개설이 지연되어.");
-          }
-        }, 10000);
-        peer.on("open", function () {
-          opened = true;
-          clearTimeout(watchdog);
-          roomRetryRef.current = 0;
-          setIsHost(true);
-          setRoomConnected(true);
-          setRoomStatus("");
-          // 이미 공유된 방 상태가 있으면 그대로 이어받는다 (방장이 바뀌어도 서사·코멘트가 사라지지 않게)
-          var cur = sharedRef.current;
-          var members = (cur.members || []).slice();
-          var me = nickname || "학생";
-          var hasMe = members.some(function (m) { return m.name === me; });
-          if (!hasMe) { members = members.concat([{ name: me, topic: expertTopic }]); }
-          sharedRef.current = {
-            sentences: (cur.sentences && cur.sentences.length > 0) ? cur.sentences : sentences.slice(),
-            sharedComments: (cur.sharedComments || []).slice(),
-            members: members,
-          };
-          setRoomMembers(members.slice());
-          pushLog("소주제 방 개설 · 같은 소주제를 선택한 팀원이 자동으로 들어옵니다");
-        });
-        peer.on("connection", function (conn) {
-          connsRef.current = connsRef.current.concat([conn]);
-          conn.on("open", function () { hostBroadcastState(); });
-          conn.on("data", function (d) { hostHandleData(d, conn); });
-          conn.on("error", function () { hostRemoveConn(conn); });
-          conn.on("close", function () { hostRemoveConn(conn); });
-        });
-        peer.on("disconnected", function () {
-          // 시그널링 서버와 끊기면 스스로 다시 붙는다 (방장이 오래 대기할 때 새 팀원이 못 들어오는 것을 막는다)
-          try { peer.reconnect(); } catch (e2) {}
-        });
-        peer.on("error", function (e) {
-          if (e && e.type === "unavailable-id") {
-            // 누군가 이 소주제 방의 방장이다: 참가자로 접속한다
-            clearTimeout(watchdog);
-            try { peer.destroy(); } catch (e2) {}
-            peerRef.current = null;
-            connsRef.current = [];
-            connNameMapRef.current = {};
-            if (opened) {
-              // 내가 방장이었는데 아이디를 다른 사람이 이어받았다: 그 방에 참가자로 다시 붙는다
-              opened = false;
-              setIsHost(false);
-              setRoomConnected(false);
-            }
-            connectAsMember(roomId);
-          } else if (!opened) {
-            opened = true;
-            clearTimeout(watchdog);
-            try { peer.destroy(); } catch (e2) {}
-            peerRef.current = null;
-            roomRetry("방 개설 실패(" + (e && e.type ? e.type : "오류") + ").");
-          }
-        });
-      } catch (e) {
-        roomRetry("방 개설 실패.");
-      }
-    });
-  };
-
-  const connectAsMember = function (roomId) {
-    loadPeerLib(function (ok) {
-      if (!ok) {
-        setRoomStatus("이 환경에서는 실시간 연결 모듈을 불러올 수 없습니다. Netlify에 배포한 뒤 사용해 주세요.");
-        return;
-      }
-      var settled = false;
-      var watchdog = null;
-      var peer = null;
-      var fail = function (reason) {
-        if (settled) return;
-        settled = true;
-        if (watchdog) { clearTimeout(watchdog); }
-        try { if (peer) { peer.destroy(); } } catch (e2) {}
-        roomRetry(reason);
-      };
-      try {
-        peer = new window.Peer();
-        peerRef.current = peer;
-        peer.on("open", function () {
-          var conn = peer.connect(roomId, { reliable: true });
-          hostConnRef.current = conn;
-          conn.on("open", function () {
-            settled = true;
-            if (watchdog) { clearTimeout(watchdog); }
-            roomRetryRef.current = 0;
-            setIsHost(false);
-            setRoomConnected(true);
-            setRoomStatus("");
-            try { conn.send({ type: "hello", name: nickname || "학생", topic: expertTopic }); } catch (e) {}
-            pushLog("소주제 방 자동 참가");
-          });
-          conn.on("data", memberHandleData);
-          conn.on("error", function () {
-            if (!settled) { fail("연결 오류."); return; }
-            setRoomStatus("방장과의 연결에 문제가 생겼습니다. 자동으로 다시 연결합니다...");
-            roomRetry("방장과의 연결 오류.");
-          });
-          conn.on("close", function () {
-            if (!settled) { fail("연결이 끊어져."); return; }
-            // 방장이 탭을 닫거나 나갔으면 자동으로 다시 방을 찾는다 (이 과정에서 방장 역할을 이어받을 수도 있다)
-            setRoomStatus("방장과의 연결이 끊어졌습니다. 자동으로 다시 연결합니다...");
-            roomRetry("방장과의 연결이 끊어져.");
-          });
-          watchdog = setTimeout(function () {
-            if (!settled) { fail("연결이 늦어져."); }
-          }, 10000);
-        });
-        peer.on("disconnected", function () {
-          // 시그널링 서버와 끊기면 스스로 다시 붙는다
-          try { peer.reconnect(); } catch (e2) {}
-        });
-        peer.on("error", function (e) {
-          var t = e && e.type ? e.type : "";
-          if (t === "peer-unavailable") {
-            // 아직 이 소주제의 방이 없다: 내가 방장이 된다
-            if (settled) return;
-            settled = true;
-            if (watchdog) { clearTimeout(watchdog); }
-            try { peer.destroy(); } catch (e2) {}
-            becomeHost(roomId);
-          } else {
-            fail("연결 실패(" + (t || "오류") + ").");
-          }
-        });
-      } catch (e) {
-        fail("연결 실패.");
-      }
-    });
-  };
-
-  // 학습을 시작하면 선택한 소주제의 방에 자동으로 들어간다 (방이 없으면 방장이 된다)
-  const autoRoom = function () {
-    var roomId = roomIdForTopic(expertTopic);
     roomIdRef.current = roomId;
-    setRoomStatus("같은 소주제(" + expertTopic + ")의 팀 방을 찾는 중...");
-    connectAsMember(roomId);
+    if (!relayIdRef.current) {
+      try {
+        var pid = window.localStorage.getItem("jigsawPid");
+        if (!pid) {
+          pid = "p" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+          window.localStorage.setItem("jigsawPid", pid);
+        }
+        relayIdRef.current = pid;
+      } catch (e) {
+        relayIdRef.current = "p" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+      }
+    }
+    relayActiveRef.current = true;
+    relayGenRef.current += 1;
+    var gen = relayGenRef.current;
+    setRoomStatus("같은 소주제(" + expertTopic + ")의 팀 방에 접속하는 중...");
+    relayPost("join", { name: nickname || "학생", topic: expertTopic }).then(function () {
+      if (!relayActiveRef.current || relayGenRef.current !== gen) return;
+      relayBackoffRef.current = 0;
+      pollOnce(gen);
+    }).catch(function () {
+      if (!relayActiveRef.current || relayGenRef.current !== gen) return;
+      relayBackoffRef.current += 1;
+      if (relayBackoffRef.current > 5) {
+        setRoomStatus("방에 접속하지 못했습니다. 계속 자동으로 시도합니다...");
+        setTimeout(function () { relayJoin(roomId); }, 8000);
+        return;
+      }
+      setRoomStatus("방 접속이 지연되어 자동으로 다시 시도합니다 (" + relayBackoffRef.current + "/5)...");
+      setTimeout(function () { relayJoin(roomId); }, 1000 * relayBackoffRef.current);
+    });
   };
 
-  // "다시 연결": 남은 연결을 정리하고 방을 처음부터 다시 찾는다 (공유된 방 상태는 유지)
+  // 학습을 시작하면 선택한 소주제의 방에 자동으로 들어간다 (첫 입장자가 방장이 된다)
+  const autoRoom = function () {
+    relayJoin(roomIdForTopic(expertTopic));
+  };
+
+  // "다시 연결": 폴링을 끊고 방에 처음부터 다시 접속한다 (공유된 방 상태는 유지)
   const reconnectRoom = function () {
-    try { if (hostConnRef.current) { hostConnRef.current.close(); } } catch (e) {}
-    connsRef.current.forEach(function (c) { try { c.close(); } catch (e) {} });
-    try { if (peerRef.current) { peerRef.current.destroy(); } } catch (e) {}
-    connsRef.current = [];
-    connNameMapRef.current = {};
-    hostConnRef.current = null;
-    peerRef.current = null;
-    roomRetryRef.current = 0;
+    relayActiveRef.current = false;
+    relayGenRef.current += 1;
+    relayBackoffRef.current = 0;
+    roomConnectedRef.current = false;
+    isHostRef.current = false;
     setIsHost(false);
     setRoomConnected(false);
     autoRoom();
   };
 
   const leaveRoom = function () {
-    try { if (hostConnRef.current) { hostConnRef.current.close(); } } catch (e) {}
-    connsRef.current.forEach(function (c) { try { c.close(); } catch (e) {} });
-    try { if (peerRef.current) { peerRef.current.destroy(); } } catch (e) {}
-    connsRef.current = [];
-    connNameMapRef.current = {};
-    hostConnRef.current = null;
-    peerRef.current = null;
-    roomRetryRef.current = 0;
+    relayActiveRef.current = false;
+    relayGenRef.current += 1;
+    try { relayPost("leave", {}).catch(function () {}); } catch (e) {}
     sharedRef.current = { sentences: [], sharedComments: [], members: [] };
     syncKeyRef.current = "";
+    lastSeqRef.current = {};
+    hostIdRef.current = "";
+    presenceCountRef.current = -1;
+    isHostRef.current = false;
+    roomConnectedRef.current = false;
     setIsHost(false);
     setRoomConnected(false);
     setRoomMembers([]);
@@ -674,10 +618,23 @@ export default function App() {
     }
   }, [started]);
 
-  // 탭을 닫거나 새로고침할 때 피어를 즉시 정리한다 (방 아이디가 서버에 남아 다음 팀원의 참가를 막는 것을 방지)
+  // 로컬 서사를 항상 참조로 유지한다 (방장 승계 등 비동기 흐름에서 최신 값을 쓰기 위해)
+  useEffect(function () {
+    sentencesRef.current = sentences;
+  }, [sentences]);
+
+  // 탭을 닫거나 새로고침할 때 서버에 즉시 퇴장을 알린다 (멤버 목록에 남지 않게)
   useEffect(function () {
     var h = function () {
-      try { if (peerRef.current) { peerRef.current.destroy(); } } catch (e) {}
+      if (!relayActiveRef.current || !relayIdRef.current || !roomIdRef.current || !relayEndpoint) return;
+      try {
+        var payload = JSON.stringify({ op: "leave", roomId: roomIdRef.current, id: relayIdRef.current });
+        if (navigator.sendBeacon) {
+          navigator.sendBeacon(relayEndpoint, new Blob([payload], { type: "application/json" }));
+        } else {
+          fetch(relayEndpoint, { method: "POST", headers: { "Content-Type": "application/json" }, body: payload, keepalive: true }).catch(function () {});
+        }
+      } catch (e) {}
     };
     window.addEventListener("pagehide", h);
     window.addEventListener("beforeunload", h);
@@ -699,9 +656,9 @@ export default function App() {
       if (isHost) {
         sharedRef.current.sharedComments = sharedRef.current.sharedComments.concat([cmt]);
         setSharedComments(sharedRef.current.sharedComments.slice());
-        hostBroadcastState();
-      } else if (hostConnRef.current) {
-        try { hostConnRef.current.send({ type: "comment", comment: cmt }); } catch (e) {}
+        hostSendState();
+      } else {
+        relayBroadcast({ type: "comment", comment: cmt });
       }
     }
     pushLog("문장 " + (idx + 1) + "에 " + draftSide + " 코멘트 작성");
@@ -733,7 +690,7 @@ export default function App() {
           <h1 className="text-xl font-bold text-slate-900 mb-1">모둠 학습 워크플로우</h1>
           <p className="text-sm text-slate-500 mb-6">전문가 그룹에서 서사를 분석·수정하고, 원모둠에서 동료의 서사와 비교합니다. 이름 대신 닉네임을 사용하세요.</p>
           <div className="bg-indigo-50 border border-indigo-200 rounded-md px-3 py-2 text-[11px] text-indigo-700 mb-6">
-            학습을 시작하면 선택한 소주제의 팀 방에 자동으로 들어갑니다. 같은 소주제를 선택한 친구들과 실시간으로 연결됩니다.
+            학습을 시작하면 선택한 소주제의 팀 방에 자동으로 들어갑니다. 같은 소주제를 선택한 친구들과 자동으로 연결됩니다.
           </div>
           <div className="space-y-4">
             <div>
@@ -840,7 +797,7 @@ export default function App() {
                       </span>
                     )}
                   </div>
-                  <p className="text-[11px] text-slate-500 mb-3">학습을 시작하면 "{expertTopic}" 팀 방에 자동으로 들어갑니다. 같은 소주제를 선택한 팀원들과 서사와 주장·반박 코멘트가 실시간으로 공유됩니다. 방에서 누군가 AI 서사를 생성하면 다른 팀원은 그동안 생성을 할 수 없고, 완료된 서사는 모두에게 자동 공유됩니다. 연결이 끊기면 자동으로 다시 이어 붙습니다.</p>
+                  <p className="text-[11px] text-slate-500 mb-3">학습을 시작하면 "{expertTopic}" 팀 방에 자동으로 들어갑니다. 같은 소주제를 선택한 팀원들과 서사와 주장·반박 코멘트가 자동으로 공유됩니다 (몇 초 안에 반영). 방에서 누군가 AI 서사를 생성하면 다른 팀원은 그동안 생성을 할 수 없고, 완료된 서사는 모두에게 자동 공유됩니다. 연결이 끊기면 자동으로 다시 이어 붙습니다.</p>
                   <div className="flex flex-wrap items-center gap-3">
                     <span className="text-[11px] text-slate-600">
                       {roomConnected ? "참가자: " + roomMembers.map(function (m) { return m.name; }).join(", ") : (roomStatus || "대기 중")}
