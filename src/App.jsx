@@ -771,12 +771,14 @@ export default function App() {
                                     );
                                   })}
                                 </div>
-                                <div className="flex gap-2">
-                                  <input value={draft.text} onChange={function (e) { setDraftMap(function (cur) { const next = Object.assign({}, cur); next[idx] = Object.assign({}, draft, { text: e.target.value }); return next; }); }}
+                                <div className="flex gap-2 items-start">
+                                  <textarea value={draft.text} onChange={function (e) { setDraftMap(function (cur) { const next = Object.assign({}, cur); next[idx] = Object.assign({}, draft, { text: e.target.value }); return next; }); }} onKeyDown={function (e) { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); addComment(idx); } }}
                                     placeholder={draft.side === "주장" ? "이 문장에서 주장할 점을 쓰기" : "다른 주장에 대한 반박을 쓰기"}
-                                    className="flex-1 text-xs border border-slate-300 rounded-md px-2 py-1.5 focus:outline-none focus:ring-2 focus:ring-indigo-400" />
-                                  <button onClick={function () { addComment(idx); }} className="text-xs font-bold bg-slate-800 text-white px-3 rounded-md hover:bg-slate-700">작성</button>
+                                    rows="1"
+                                    className="flex-1 text-xs border border-slate-300 rounded-md px-2 py-1.5 focus:outline-none focus:ring-2 focus:ring-indigo-400 resize-none" />
+                                  <button onClick={function () { addComment(idx); }} className="text-xs font-bold bg-slate-800 text-white px-3 py-1.5 rounded-md hover:bg-slate-700 shrink-0">작성</button>
                                 </div>
+                                <div className="text-[10px] text-slate-400 pl-0.5">Enter 전송 · Shift+Enter 줄바꿈</div>
                               </div>
                             )}
                           </div>
