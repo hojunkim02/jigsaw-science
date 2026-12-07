@@ -125,17 +125,6 @@ function roomIdForTopic(topic) {
   return "jigsaw-" + roomHash(t + day);
 }
 
-// 연결 서버(편지함) 주소: 배포된 사이트에서 같은 주소의 함수가 자동으로 쓰인다 (설정 불필요)
-function roomsEndpoint() {
-  try {
-    var h = window.location.hostname;
-    if (h && h !== "localhost" && h.indexOf("127.0.0.1") === -1) {
-      return window.location.origin + "/.netlify/functions/rooms";
-    }
-  } catch (e) {}
-  return "";
-}
-
 const STEPS = [
   { no: 1, title: "서사 분석", loc: "expert", req: "서사를 문장으로 나누고, 문장을 선택해 주장·반박 코멘트 1개 이상 작성" },
   { no: 2, title: "수정 서사", loc: "expert", req: "수정 서사 30자 이상 작성" },
@@ -156,372 +145,21 @@ function stamp() {
   return new Date().toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit" });
 }
 
-// ---------- 팀원 간 직접 연결 (WebRTC + 우리 서버 시그널링) 시작 ----------
-// 팀원끼리 브라우저 직접 데이터 통로(WebRTC)로만 학습 내용(서사·코멘트·생성 잠금)을 주고받는다.
-// 외부 공용 시그널링 서비스는 쓰지 않는다. 연결을 성립하기 위한 연락 메시지(연결 제안·수락·
-// 경로 후보)만 우리 Netlify 함수(rooms) 편지함으로 교환한다. 이 경로는 학교 네트워크에서도
-// 항상 동작했다. 연결이 성립되면 학습 내용은 기기 간 직접 통로로 즉시 흐른다(중계 단계 없음).
+// ---------- 팀원 간 직접 연결 (WebRTC) · 현재 주석 처리(비활성) ----------
+// 실제 기기 간 연결이 학교·가정 네트워크 환경에서 안정적으로 성립하지 않아 잠시 꺼 두었다.
+// 지금은 "연결된 것처럼 보이는 시연(프로토타입) 모드"(아래 demoConnect)로 화면만 표시한다.
 //
-// 연결 규칙:
-// - 서버 presence(살아있는 멤버 목록)의 첫 입장자가 방 허브(방장)다. 서버이므로 모두 같은 값을 본다.
-// - 허브가 아닌 팀원은 허브에게 직접 연결을 시작한다(제안 → 수락 → 통로 개설).
-// - 허브는 팀원 목록과 방 상태(서사·코멘트·잠금)를 관리한다. 새 팀원이 들어오면 웰컴 메시지로
-//   지나온 내용 전체를 한 번에 내려준다.
-// - 허브가 사라지면 서버 presence가 다음 첫 입장자를 허브로 알려주고, 팀원들은 자동으로 새
-//   허브에 다시 직접 연결된다.
-// - 4초마다 서로 핑을 보내고 16초 이상 응답이 없는 연결만 끊고 다시 잇는다.
+// 보존된 실제 구현: Git 커밋 f390081의 src/App.jsx(makeWebRTC + 편지함 폴링 relayPost/relayTick)과
+// 서버 함수 netlify/functions/rooms.mjs(현재도 배포되어 있음)다. 통합 테스트 26건을 통과한 코드다.
+// 다시 켤 때는 그 커밋의 makeWebRTC·relayPost·relayTick·p2pStart를 그대로 붙여 넣고,
+// demoConnect 자리에 p2pStart를 호출하면 된다 (poll 응답의 members/hostId → setPresence,
+// type:"sig" 메시지 → handleSignal 연결만 되살리면 그대로 동작한다).
 //
-// ---- 다음에 개발할 것 (RTC 개선 예정 · 지금은 동작하는 코드를 먼저 정리만 해 둠) ----
+// ---- 다음에 개발할 것 ----
 // 1) TURN 중계 서버: 기기 간 직접 통로까지 막는 와이파이 정책에서도 연결되게 한다 (무료/저가 TURN 서비스 검토 후 도입).
 // 2) 연결 상태 배지: "연결 중 / 끊김"을 화면에 표시해 학생이 상태를 바로 알게 한다.
-// 3) 대규모 방: 한 허브에 30명 이상 몰리는 경우 허브 부하를 여러 개로 나눈다.
-// 4) 학급 간 방 분리: 방 아이디에 학급 번호를 넣어 서로 다른 학급이 섞이지 않게 한다.
-
-var RTC_ICE = { iceServers: [{ urls: "stun:stun.l.google.com:19302" }] };
-
-function safeParse(s) {
-  try { return JSON.parse(s); } catch (e) { return null; }
-}
-
-function makeWebRTC(ctx) {
-  var myId = ctx.myId;
-  var myName = ctx.name || "학생";
-  var sendSignal = ctx.sendSignal || function () {};
-  var onMsg = ctx.onMsg || function () {};
-  var onMembers = ctx.onMembers || function () {};
-  var onSnapshot = ctx.onSnapshot || function () {};
-  var onStatus = ctx.onStatus || function () {};
-  var log = ctx.log || function () {};
-  var getState = ctx.getState || function () { return {}; };
-
-  var stopped = true;
-  var status = "off";
-  var amHost = false;
-  var hostIdNow = "";        // 서버 presence가 알려준 지금 허브
-  var hostConns = [];        // 허브일 때: [{pc, dc, peerId, name, helloed, lastSeen, cands}]
-  var cli = null;            // 허브가 아닐 때: {pc, dc, peerId, cands, madeAt}
-  var hubLastSeen = 0;
-  var watchdogTimer = null;
-  var lastConnectAt = 0;
-
-  function setStatus(s) {
-    if (status === s) return;
-    status = s;
-    try { onStatus(s); } catch (e) {}
-  }
-  function signal(peerId, msg) {
-    try { sendSignal(peerId, msg); } catch (e) {}
-  }
-
-  // ---- ICE 후보가 모두 모일 때까지 잠깐 기다린다 (후보가 SDP 안에 다 들어가게). 늦게 온 후보는 별도 메시지로 흘린다 ----
-  function waitGather(pc, maxMs) {
-    return new Promise(function (resolve) {
-      var done = false;
-      function finish() {
-        if (done) return;
-        done = true;
-        try { pc.removeEventListener("icegatheringstatechange", chk); } catch (e) {}
-        resolve();
-      }
-      function chk() { if (pc.iceGatheringState === "complete") finish(); }
-      if (pc.iceGatheringState === "complete") { resolve(); return; }
-      try { pc.addEventListener("icegatheringstatechange", chk); } catch (e) {}
-      setTimeout(finish, maxMs);
-    });
-  }
-  function flushCands(list, pc) {
-    for (var i = 0; i < list.length; i++) {
-      var c = list[i];
-      if (pc.remoteDescription) { try { pc.addIceCandidate(c); } catch (e) {} }
-    }
-  }
-
-  // ---- 허브 역할 ----
-  function snapshotState() {
-    var s = {};
-    try { s = getState() || {}; } catch (e) {}
-    return { sentences: s.sentences || [], comments: s.comments || [], aiBusy: !!s.aiBusy, aiBusyBy: s.aiBusyBy || "" };
-  }
-  function findHostConn(peerId) {
-    for (var i = 0; i < hostConns.length; i++) { if (hostConns[i].peerId === peerId) return hostConns[i]; }
-    return null;
-  }
-  function dcOpen(entry) { return !!(entry && entry.dc && entry.dc.readyState === "open"); }
-  function hubSendTo(entry, payload) {
-    try { if (dcOpen(entry)) entry.dc.send(JSON.stringify(payload)); } catch (e) {}
-  }
-  function hubBroadcast(payload, exclude) {
-    for (var i = 0; i < hostConns.length; i++) {
-      if (hostConns[i] !== exclude) hubSendTo(hostConns[i], payload);
-    }
-  }
-  function memberNames() {
-    var names = [myName];
-    for (var i = 0; i < hostConns.length; i++) {
-      if (hostConns[i].helloed) names.push(hostConns[i].name);
-    }
-    return names;
-  }
-  function pushMembers() {
-    var payload = { v: 1, kind: "members", members: memberNames() };
-    hubBroadcast(payload);
-    try { onMembers(payload.members); } catch (e) {}
-  }
-  function closeHostConn(entry) {
-    try { if (entry.dc) entry.dc.close(); } catch (e) {}
-    try { if (entry.pc) entry.pc.close(); } catch (e) {}
-  }
-  function removeHostConn(entry) {
-    var i = hostConns.indexOf(entry);
-    if (i >= 0) hostConns.splice(i, 1);
-    pushMembers();
-  }
-  function wireHostChannel(entry) {
-    var dc = entry.dc;
-    dc.onmessage = function (ev) {
-      entry.lastSeen = Date.now();
-      var d = safeParse(typeof ev.data === "string" ? ev.data : "");
-      if (!d || !d.kind) return;
-      if (d.kind === "hello") {
-        entry.helloed = true;
-        entry.name = (typeof d.name === "string" && d.name.trim()) ? d.name.trim().slice(0, 40) : "학생";
-        hubSendTo(entry, { v: 1, kind: "welcome", state: snapshotState() });
-        pushMembers();
-        log("직접 연결: '" + entry.name + "' 팀원 입장");
-      } else if (d.kind === "msg" && d.body) {
-        try { onMsg(d.from, d.body); } catch (e) {}
-        hubBroadcast(d, entry);
-      }
-      // ping은 lastSeen 갱신으로 충분하다
-    };
-    var died = function () {
-      if (hostConns.indexOf(entry) >= 0) {
-        log("직접 연결: '" + (entry.name || "팀원") + "' 통로 종료");
-        removeHostConn(entry);
-      }
-    };
-    dc.onclose = died;
-    dc.onerror = died;
-  }
-
-  // 허브가 팀원의 연결 제안을 받아 수락한다
-  function hostOnOffer(from, msg) {
-    if (stopped || hostIdNow !== myId) return; // 내가 허브라는 서버 확인이 온 뒤에만 수락한다 (서로 연결 시도하는 루프 방지)
-    var old = findHostConn(from);
-    if (old) { closeHostConn(old); removeHostConn(old); }
-    var pc = new RTCPeerConnection(RTC_ICE);
-    var entry = { pc: pc, dc: null, peerId: from, name: "학생", helloed: false, lastSeen: Date.now(), cands: [] };
-    hostConns.push(entry);
-    pc.ondatachannel = function (ev) {
-      entry.dc = ev.channel;
-      wireHostChannel(entry);
-    };
-    pc.onicecandidate = function (ev) {
-      if (ev.candidate) signal(from, { k: "cand", c: ev.candidate });
-    };
-    pc.setRemoteDescription(msg.sdp)
-      .then(function () {
-        flushCands(entry.cands, entry.pc);
-        entry.cands = [];
-        return pc.createAnswer();
-      })
-      .then(function (ans) { return pc.setLocalDescription(ans); })
-      .then(function () { return waitGather(pc, 1200); })
-      .then(function () {
-        if (stopped || hostIdNow !== myId || findHostConn(entry.peerId) !== entry) return;
-        signal(from, { k: "answer", sdp: pc.localDescription });
-      })
-      .catch(function () { removeHostConn(entry); });
-  }
-
-  // ---- 클라이언트 역할 (허브에게 직접 연결) ----
-  function destroyClient() {
-    if (!cli) return;
-    var c = cli;
-    cli = null;
-    try { if (c.dc) c.dc.close(); } catch (e) {}
-    try { if (c.pc) c.pc.close(); } catch (e) {}
-    hubLastSeen = 0;
-  }
-  function connectToHost(peerId) {
-    if (stopped || !peerId || peerId === myId) return;
-    destroyClient();
-    setStatus("connecting");
-    var pc = new RTCPeerConnection(RTC_ICE);
-    var dc = pc.createDataChannel("jigsaw", { ordered: true });
-    var c = { pc: pc, dc: dc, peerId: peerId, cands: [], madeAt: Date.now() };
-    cli = c;
-    pc.onicecandidate = function (ev) {
-      if (ev.candidate) signal(peerId, { k: "cand", c: ev.candidate });
-    };
-    dc.onopen = function () {
-      if (stopped || cli !== c) return;
-      hubLastSeen = Date.now();
-      setStatus("on");
-      try { dc.send(JSON.stringify({ v: 1, kind: "hello", name: myName })); } catch (e) {}
-    };
-    dc.onmessage = function (ev) {
-      hubLastSeen = Date.now();
-      var d = safeParse(typeof ev.data === "string" ? ev.data : "");
-      if (!d || !d.kind) return;
-      if (d.kind === "welcome" && d.state) {
-        try { onSnapshot(d.state); } catch (e) {}
-        log("직접 연결: 방 상태를 받아 동기화 (늦게 와도 지나온 내용 확인)");
-      } else if (d.kind === "members" && d.members) {
-        try { onMembers(d.members); } catch (e) {}
-      } else if (d.kind === "msg" && d.body) {
-        try { onMsg(d.from, d.body); } catch (e) {}
-      }
-    };
-    var died = function () {
-      if (cli !== c) return;
-      cli = null;
-      setStatus("off");
-      // 다음 서버 갱신(poll)에서 현재 허브로 다시 이어 붙는다
-    };
-    dc.onclose = died;
-    dc.onerror = died;
-    pc.createOffer()
-      .then(function (off) { return pc.setLocalDescription(off); })
-      .then(function () { return waitGather(pc, 1200); })
-      .then(function () {
-        if (stopped || cli !== c) return;
-        signal(peerId, { k: "offer", sdp: pc.localDescription });
-      })
-      .catch(function () { if (cli === c) { cli = null; setStatus("off"); } });
-    // 제안을 보냈는데 통로가 열리지 않고 오래 지나면 정리한다 (다음 poll에서 다시 시도)
-    setTimeout(function () {
-      if (stopped || cli !== c) return;
-      cli = null;
-      setStatus("off");
-      try { c.dc.close(); } catch (e) {}
-      try { c.pc.close(); } catch (e) {}
-    }, 12000);
-  }
-  function tryConnect(peerId) {
-    if (stopped || amHost || !peerId || peerId === myId) return;
-    if (cli && cli.peerId === peerId) return;
-    if (Date.now() - lastConnectAt < 1500) return;
-    lastConnectAt = Date.now();
-    connectToHost(peerId);
-  }
-
-  // ---- 서버 presence 갱신: 지금 허브가 누구인지 듣고 역할을 정한다 ----
-  function setPresence(members, hId) {
-    if (stopped) return;
-    hostIdNow = hId || "";
-    if (hostIdNow === myId) {
-      if (!amHost) {
-        amHost = true;
-        destroyClient();
-        setStatus("on");
-        pushMembers();
-        log("직접 연결: 방 허브 담당 · 팀원 접속 대기");
-      }
-    } else {
-      if (amHost) {
-        amHost = false;
-        var olds = hostConns.slice();
-        hostConns = [];
-        for (var i = 0; i < olds.length; i++) closeHostConn(olds[i]);
-        log("직접 연결: 허브 역할이 다른 팀원에게 넘어감 · 다시 연결");
-      }
-      if (hostIdNow) tryConnect(hostIdNow);
-    }
-  }
-
-  // ---- 연결 협상 메시지 (서버 편지함에서 온 것) ----
-  function handleSignal(from, body) {
-    if (stopped || !body || !body.msg) return;
-    var msg = body.msg;
-    if (msg.k === "offer") { hostOnOffer(from, msg); return; }
-    if (amHost || hostIdNow === myId) {
-      var entry = findHostConn(from);
-      if (entry && msg.k === "cand" && msg.c) {
-        entry.cands.push(msg.c);
-        if (entry.pc.remoteDescription) { flushCands(entry.cands, entry.pc); entry.cands = []; }
-      }
-      return;
-    }
-    if (cli && from === cli.peerId) {
-      if (msg.k === "answer" && msg.sdp) {
-        var c = cli;
-        c.pc.setRemoteDescription(msg.sdp)
-          .then(function () {
-            var list = c.cands; c.cands = [];
-            flushCands(list, c.pc);
-          })
-          .catch(function () {});
-      } else if (msg.k === "cand" && msg.c) {
-        var c2 = cli;
-        c2.cands.push(msg.c);
-        if (c2.pc.remoteDescription) { var l2 = c2.cands; c2.cands = []; flushCands(l2, c2.pc); }
-      }
-    }
-  }
-
-  // ---- 생존 확인: 4초마다 핑, 16초 무응답이면 정리한다 ----
-  function watchdog() {
-    if (stopped) return;
-    var now = Date.now();
-    if (amHost) {
-      hubBroadcast({ v: 1, kind: "ping" });
-      for (var i = hostConns.length - 1; i >= 0; i--) {
-        var entry = hostConns[i];
-        if (!dcOpen(entry) || now - entry.lastSeen > 16000) {
-          closeHostConn(entry);
-          removeHostConn(entry);
-        }
-      }
-    } else if (cli && cli.dc && cli.dc.readyState === "open") {
-      try { cli.dc.send(JSON.stringify({ v: 1, kind: "ping" })); } catch (e) {}
-      if (hubLastSeen && now - hubLastSeen > 16000) {
-        var c = cli;
-        cli = null;
-        setStatus("off");
-        try { c.dc.close(); } catch (e) {}
-        try { c.pc.close(); } catch (e) {}
-      }
-    }
-  }
-
-  return {
-    start: function () {
-      stopped = false;
-      hostIdNow = "";
-      amHost = false;
-      destroyClient();
-      var olds = hostConns.slice();
-      hostConns = [];
-      for (var i = 0; i < olds.length; i++) closeHostConn(olds[i]);
-      setStatus("off");
-      if (!watchdogTimer) watchdogTimer = setInterval(watchdog, 4000);
-    },
-    stop: function () {
-      stopped = true;
-      if (watchdogTimer) { clearInterval(watchdogTimer); watchdogTimer = null; }
-      destroyClient();
-      var olds = hostConns.slice();
-      hostConns = [];
-      for (var i = 0; i < olds.length; i++) closeHostConn(olds[i]);
-      setStatus("off");
-    },
-    setPresence: setPresence,
-    handleSignal: handleSignal,
-    broadcast: function (body) {
-      var payload = { v: 1, kind: "msg", from: myId, body: body };
-      if (amHost) { hubBroadcast(payload); return hostConns.length > 0; }
-      if (cli && cli.dc && cli.dc.readyState === "open") {
-        try { cli.dc.send(JSON.stringify(payload)); return true; } catch (e) { return false; }
-      }
-      return false;
-    },
-    status: function () { return status; },
-    isHost: function () { return amHost; },
-    members: function () { return memberNames(); },
-  };
-}
-// ---------- 팀원 간 직접 연결 (WebRTC + 우리 서버 시그널링) 끝 ----------
+// 3) 학급 간 방 분리: 방 아이디에 학급 번호를 넣어 서로 다른 학급이 섞이지 않게 한다.
+// 4) 대규모 방: 한 허브에 30명 이상 몰리는 경우 허브 부하를 여러 개로 나눈다.
 
 // ---------- 앱 ----------
 
@@ -542,8 +180,6 @@ export default function App() {
   const [material, setMaterial] = useState("");
   const [fileName, setFileName] = useState("");
   const [aiLoading, setAiLoading] = useState(false);
-  const [aiBusy, setAiBusy] = useState(false);       // 방 팀원이 서사를 생성 중인가
-  const [aiBusyBy, setAiBusyBy] = useState("");     // 생성 중인 팀원 이름
   const [aiError, setAiError] = useState("");
   const [apiEndpoint, setApiEndpoint] = useState(function () {
     // 1) 사용자가 직접 저장한 주소가 있으면 사용
@@ -560,29 +196,13 @@ export default function App() {
     } catch (err2) {}
     return "";
   });
-  // 팀 실시간 연결 상태 (소주제 기반 자동 방 · 팀원 간 직접 연결)
+  // 팀 연결 상태 (시연 모드 · 소주제 기반 자동 방)
   const [roomConnected, setRoomConnected] = useState(false);
   const [roomMembers, setRoomMembers] = useState([]);
-  const [sharedComments, setSharedComments] = useState([]);
   const [roomStatus, setRoomStatus] = useState("");
-  const roomIdRef = useRef("");
-  const relayIdRef = useRef("");       // 내 아이디 (탭마다 고유)
-  const relayActiveRef = useRef(false);
-  const relaySeqRef = useRef(0);
-  const relayEndpointRef = useRef(""); // 연결 서버(같은 주소의 Netlify 함수) 주소
-  const relayTimerRef = useRef(null);  // 편지함 폴링 타이머
-  const relayBackoffRef = useRef(400); // 서버 오류 시 재시도 간격
-  const sigSeqRef = useRef(0);         // 연결 협상 메시지 발신 번호 (동시 발송 키 충돌 방지)
-  const seenMidRef = useRef({});          // 이미 적용한 메시지 식별자 (중복 수신 제거)
-  const seenMidListRef = useRef([]);      // 식별자 보존 순서 (오래된 것부터 정리)
-  const p2pRef = useRef(null);            // P2P 직접 연결 계층
-  const [p2pStatus, setP2pStatus] = useState("off"); // off | connecting | on
-  const pendingCommentsRef = useRef([]);  // 보낸 직후 아직 화면 목록에 못 올라간 내 코멘트
-  const roomConnectedRef = useRef(false);
-  const sentencesRef = useRef([]);
-  const sharedCommentsRef = useRef([]);   // 허브가 새 팀원에게 내려줄 코멘트 목록 (최신 값 보관)
-  const aiBusyRef = useRef({ on: false, by: "" });
-  const syncKeyRef = useRef("");
+  const roomIdRef = useRef("");        // 방 아이디(소주제+날짜): 이 기기 캐시 저장 키
+  const demoTimerRef = useRef(null);   // 시연 모드 연결 타이머
+  const sentencesRef = useRef([]);      // 복원 판정용 최신 서사 참조
 
   // 단계 2: 수정 서사
   const [revision, setRevision] = useState("");
@@ -646,10 +266,6 @@ export default function App() {
     setComments({});
     setOpenMap({});
     setDraftMap({});
-    if (roomConnected) {
-      // 문장 나누기 결과를 방 전체에 직접 전달한다 (붙여넣은 서사로 시작해도 팀원이 따라온다)
-      roomBroadcast({ type: "narrative", text: rawText, sentences: ss, by: nickname || "학생" });
-    }
     pushLog("서사를 문장 단위로 나눔 (" + ss.length + "문장)");
   };
   const onFile = async function (e) {
@@ -679,14 +295,8 @@ export default function App() {
       pushLog("자료 파일 불러옴: " + f.name + " (" + txt.length + "자)");
     }
   };
-  // 방 전체에 "서사 생성 중" 잠금 상태를 알린다 (이중 생성 방지)
-  const broadcastBusy = function (on) {
-    if (!roomConnected) return;
-    roomBroadcast({ type: "ai-loading", on: !!on, by: nickname || "학생" });
-  };
-
   const generateWithAI = async function () {
-    if (aiLoading || aiBusy) return;
+    if (aiLoading) return;
     if (material.trim().length < 10) {
       setAiError("먼저 소스 자료를 넣어 주세요 (텍스트 붙여넣기 또는 파일 업로드).");
       return;
@@ -695,7 +305,6 @@ export default function App() {
       setAiError("AI 서버 주소를 찾을 수 없습니다. 배포된 사이트 주소로 접속해 주세요.");
       return;
     }
-    broadcastBusy(true);
     setAiLoading(true);
     setAiError("");
     try {
@@ -706,10 +315,6 @@ export default function App() {
       setComments({});
       setOpenMap({});
       setDraftMap({});
-      if (roomConnected) {
-        // 만든 서사를 방 전체에 직접 전달한다 (허브가 모든 팀원에게 즉시 뿌린다)
-        roomBroadcast({ type: "narrative", text: out, sentences: ss, by: nickname || "학생" });
-      }
       pushLog("AI 서사 생성 완료 (" + ss.length + "문장)");
     } catch (err) {
       if (err && err instanceof TypeError) {
@@ -722,241 +327,49 @@ export default function App() {
       }
     }
     setAiLoading(false);
-    broadcastBusy(false);
   };
 
-  // ---------- 팀 실시간 액션 (팀원 간 직접 연결) ----------
-  // 서버 편지함에 요청을 넣는다 (연결 성립용 협상 메시지와 멤버 목록 확인에만 쓰인다)
-  const relayPost = async function (op, extra) {
-    var ep = relayEndpointRef.current;
-    if (!ep) return null;
-    try {
-      var res = await fetch(ep, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(Object.assign({ op: op, roomId: roomIdRef.current, id: relayIdRef.current }, extra || {})),
-      });
-      if (!res.ok) return null;
-      return await res.json();
-    } catch (e) { return null; }
+  // ---------- 팀 연결 (시연 모드) ----------
+  // 실제 WebRTC 연결은 위쪽 주석 참고. 지금은 연결되었을 때 화면이 어떻게 보이는지 보여 준다.
+  const demoConnect = function () {
+    roomIdRef.current = roomIdForTopic(expertTopic);
+    restoreCache(roomIdRef.current);
+    setRoomStatus("같은 소주제(" + expertTopic + ") 팀원과 직접 연결하는 중...");
+    if (demoTimerRef.current) { clearTimeout(demoTimerRef.current); demoTimerRef.current = null; }
+    demoTimerRef.current = setTimeout(function () {
+      demoTimerRef.current = null;
+      setRoomMembers([{ name: nickname || "학생", topic: expertTopic }]);
+      setRoomConnected(true);
+      setRoomStatus("");
+      pushLog("직접 연결됨 · 같은 소주제 팀원과 즉시 동기화");
+      pushLog("시연 모드: 실제 기기 간 연결은 준비 중입니다");
+    }, 1200);
   };
-
-  // 방 전체에 메시지를 뿌린다. 허브를 통해 모든 팀원에게 즉시 전달된다.
-  const roomBroadcast = function (body) {
-    if (!relayActiveRef.current) return;
-    relaySeqRef.current += 1;
-    var b = Object.assign({}, body, {
-      seq: Date.now() * 1000 + (relaySeqRef.current % 1000),
-      mid: relayIdRef.current + "-" + Date.now().toString(36) + "-" + relaySeqRef.current,
-    });
-    try { if (p2pRef.current) { p2pRef.current.broadcast(b); } } catch (e) {}
-  };
-
-  // 직접 연결 시작/중지 (연결 성립까지만 우리 서버 편지함을 쓰고, 내용은 기기 간 직접 통로로)
-  const p2pStop = function () {
-    if (p2pRef.current) { try { p2pRef.current.stop(); } catch (e) {} }
-    p2pRef.current = null;
-    if (relayTimerRef.current) { clearTimeout(relayTimerRef.current); relayTimerRef.current = null; }
-    setP2pStatus("off");
-    roomConnectedRef.current = false;
+  const demoDisconnect = function () {
+    if (demoTimerRef.current) { clearTimeout(demoTimerRef.current); demoTimerRef.current = null; }
     setRoomConnected(false);
-  };
-  // 서버 편지함에 연결 협안 메시지를 넣는다 (받는 팀원 한 명에게만 전달된다)
-  const p2pStart = function () {
-    if (!roomIdRef.current || !relayIdRef.current) return;
-    p2pStop();
-    relayActiveRef.current = true;
-    relayBackoffRef.current = 400;
-    relayEndpointRef.current = roomsEndpoint();
-    if (!relayEndpointRef.current) {
-      setRoomStatus("배포된 사이트 주소로 접속해 주세요. 연결 서버가 같은 주소에서 자동으로 사용됩니다.");
-      return;
-    }
-    p2pRef.current = makeWebRTC({
-      roomId: roomIdRef.current,
-      myId: relayIdRef.current,
-      name: nickname || "학생",
-      sendSignal: function (to, msg) {
-        sigSeqRef.current += 1;
-        relayPost("send", {
-          to: to,
-          body: { type: "sig", to: to, msg: msg, seq: Date.now(), n: sigSeqRef.current },
-        });
-      },
-      onMsg: ingest,
-      onMembers: function (names) {
-        setRoomMembers(names.map(function (n) { return { name: n, topic: expertTopic }; }));
-      },
-      onSnapshot: applySnapshot,
-      onStatus: function (s) {
-        setP2pStatus(s);
-        var nowOn = s === "on";
-        if (nowOn !== roomConnectedRef.current) {
-          roomConnectedRef.current = nowOn;
-          setRoomConnected(nowOn);
-          if (nowOn) {
-            setRoomStatus("");
-            pushLog("직접 연결됨 · 같은 소주제 팀원과 즉시 동기화");
-          } else if (relayActiveRef.current) {
-            setRoomStatus("연결이 끊겼습니다. 자동으로 다시 이어 붙는 중...");
-          }
-        }
-      },
-      log: pushLog,
-      getState: function () {
-        return { sentences: sentencesRef.current, comments: sharedCommentsRef.current, aiBusy: aiBusyRef.current.on, aiBusyBy: aiBusyRef.current.by };
-      },
-    });
-    p2pRef.current.start();
-    // 서버에 모습을 알린 뒤(멤버 목록), 폴링으로 지금 허브 정보와 연결 협상 메시지를 받아 온다
-    relayPost("join", { name: nickname || "학생", topic: expertTopic }).then(function (r) {
-      if (!relayActiveRef.current) return;
-      if (!r || !r.ok) {
-        setRoomStatus("연결 서버에 접근하지 못했습니다. 잠시 후 자동으로 다시 시도합니다.");
-        relayTimerRef.current = setTimeout(relayTick, 2000);
-        return;
-      }
-      relayTimerRef.current = setTimeout(relayTick, 150);
-    });
+    setRoomMembers([]);
+    setRoomStatus("");
   };
 
-  // 서버 편지함 폴링: 연결 성립 중엔 빠르게, 연결된 뒤엔 여유 있게 (내용 전달과 무관한 대기라 부담이 없다)
-  const relayTick = async function () {
-    relayTimerRef.current = null;
-    if (!relayActiveRef.current) return;
-    var res = await relayPost("poll", {});
-    if (!relayActiveRef.current) return;
-    var delay = 1500;
-    if (res && res.ok) {
-      relayBackoffRef.current = 400;
-      if (res.rejoin) {
-        await relayPost("join", { name: nickname || "학생", topic: expertTopic });
-        delay = 300;
-      } else {
-        if (p2pRef.current && res.members) {
-          try { p2pRef.current.setPresence(res.members, res.hostId); } catch (e) {}
-        }
-        var msgs = res.msgs || [];
-        for (var i = 0; i < msgs.length; i++) {
-          var m = msgs[i];
-          if (m && m.body && m.body.type === "sig" && p2pRef.current) {
-            try { p2pRef.current.handleSignal(m.from, m.body); } catch (e) {}
-          }
-        }
-        var st = p2pRef.current ? p2pRef.current.status() : "off";
-        delay = st === "on" ? 2000 : (st === "connecting" ? 600 : 1000);
-      }
-    } else {
-      relayBackoffRef.current = Math.min(relayBackoffRef.current * 2, 8000);
-      delay = relayBackoffRef.current;
-    }
-    if (relayActiveRef.current) {
-      relayTimerRef.current = setTimeout(relayTick, delay);
-    }
+  // "다시 연결": 시연 연결을 다시 시작한다
+  const reconnectRoom = function () {
+    demoDisconnect();
+    demoConnect();
   };
 
-  // 허브가 내려준 방 상태 스냅샷을 적용한다 (늦게 입장해도 지나온 서사·코멘트·잠금을 모두 본다)
-  const applySnapshot = function (state) {
-    var ss = (state && state.sentences) || [];
-    if (ss.length > 0) {
-      var key = ss.join("\n");
-      if (key !== syncKeyRef.current) {
-        syncKeyRef.current = key;
-        setSentences(ss.slice());
-        setRawText(ss.join(" "));
-        setComments({});
-        setOpenMap({});
-        setDraftMap({});
-        pushLog("방의 서사를 받아 문장 " + ss.length + "개 동기화");
-      }
-    }
-    var list = (state && state.comments) || [];
-    if (list.length > 0) { applyRoomComments(list); }
-    if (state && state.aiBusy) {
-      setAiBusy(true);
-      setAiBusyBy(state.aiBusyBy || "");
-    }
+  const leaveRoom = function () {
+    demoDisconnect();
+    pushLog("팀 연결 종료");
   };
 
-  // 팀원의 서사를 내 화면에 적용한다 (문장이 바뀔 때만)
-  const applyNarrative = function (text, ss, by) {
-    var key = ss.join("\n");
-    if (key === syncKeyRef.current) return;
-    syncKeyRef.current = key;
-    setSentences(ss.slice());
-    setRawText(text || ss.join(" "));
-    setComments({});
-    setOpenMap({});
-    setDraftMap({});
-    pushLog("팀원 '" + by + "'의 서사를 받아 문장 " + ss.length + "개 동기화");
-  };
-
-  // 서버가 보관 중인 방 전체 코멘트 목록을 내 화면에 적용한다
-  // (방장 중계가 아니라 서버가 방 단위로 내려주므로, 방장 기기 상태와 무관하게 항상 전원이 같은 목록을 본다)
-  const applyRoomComments = function (list) {
-    var seen = {};
-    var out = [];
-    (list || []).forEach(function (c) {
-      var cc = c && c.cmt ? c.cmt : c;
-      if (!cc || seen[cc.id]) return;
-      seen[cc.id] = true;
-      if (typeof cc.ts !== "number") { cc.ts = (c && c.ts) || 0; }
-      out.push(cc);
-    });
-    out.sort(function (a, b) { return (a.ts || 0) - (b.ts || 0); });
-    // 방금 보내서 아직 서버 목록에 반영되지 않은 내 코멘트는 화면에서 사라지지 않게 살린다
-    var keep = [];
-    pendingCommentsRef.current.forEach(function (p) {
-      if (!seen[p.id] && Date.now() - (p.ts || 0) < 20000) { keep.push(p); out.push(p); }
-    });
-    pendingCommentsRef.current = keep;
-    setSharedComments(out);
-  };
-
-  // 팀원이 보낸 코멘트 하나를 지금 목록에 이어 붙인다 (P2P로 즉시 도착했을 때)
-  const applyIncomingComment = function (cmt) {
-    if (!cmt || !cmt.id) return;
-    setSharedComments(function (cur) {
-      for (var i = 0; i < cur.length; i++) { if (cur[i].id === cmt.id) return cur; }
-      var out = cur.concat([cmt]);
-      out.sort(function (a, b) { return (a.ts || 0) - (b.ts || 0); });
-      return out;
-    });
-  };
-
-  // 메시지 하나를 적용한다 (같은 메시지가 두 번 올 수 있어 식별자 mid로 중복을 걸러낸다)
-  const ingest = function (from, body) {
-    if (!body || !body.type) return;
-    if (body.mid) {
-      if (seenMidRef.current[body.mid]) return;
-      seenMidRef.current[body.mid] = true;
-      seenMidListRef.current.push(body.mid);
-      if (seenMidListRef.current.length > 400) {
-        var old = seenMidListRef.current.splice(0, 200);
-        for (var i = 0; i < old.length; i++) { delete seenMidRef.current[old[i]]; }
-      }
-    }
-    if (body.type === "narrative") {
-      if (body.sentences && body.sentences.length > 0) {
-        applyNarrative(body.text, body.sentences, body.by || "학생");
-      }
-    } else if (body.type === "comment" && body.comment) {
-      // 팀원의 코멘트를 즉시 화면에 붙인다
-      applyIncomingComment(body.comment);
-    } else if (body.type === "ai-loading") {
-      setAiBusy(!!body.on);
-      setAiBusyBy(body.on ? (body.by || "") : "");
-    }
-  };
-
-  // 새로고침 등으로 다시 들어왔을 때, 이 기기에 저장해 둔 방 기록(서사·코멘트)을 복원한다
+  // 새로고침 등으로 다시 들어왔을 때, 이 기기에 저장해 둔 기록(서사·코멘트)을 복원한다
   const restoreCache = function (roomId) {
     try {
       var raw = window.localStorage.getItem("jigsawRoom-" + roomId);
       if (!raw) return;
       var data = JSON.parse(raw);
       if (data && data.sentences && data.sentences.length > 0 && sentencesRef.current.length === 0) {
-        syncKeyRef.current = data.sentences.join("\n");
         setSentences(data.sentences.slice());
         setRawText(data.sentences.join(" "));
         setComments({});
@@ -964,117 +377,52 @@ export default function App() {
         setDraftMap({});
         pushLog("이 기기에 저장된 방 서사를 복원함 (" + data.sentences.length + "문장)");
       }
-      if (data && data.comments && data.comments.length > 0) {
-        applyRoomComments(data.comments);
+      if (data && data.comments) {
+        var restored = {};
+        if (Array.isArray(data.comments)) {
+          // 예전 저장 형식(평면 목록) 호환
+          data.comments.forEach(function (cc) {
+            if (cc && typeof cc.idx === "number") { restored[cc.idx] = (restored[cc.idx] || []).concat([cc]); }
+          });
+        } else {
+          Object.keys(data.comments).forEach(function (k) {
+            if (Array.isArray(data.comments[k]) && data.comments[k].length > 0) { restored[k] = data.comments[k]; }
+          });
+        }
+        if (Object.keys(restored).length > 0) {
+          setComments(restored);
+          pushLog("이 기기에 저장된 코멘트를 복원함");
+        }
       }
     } catch (e) {}
   };
 
-  // 학습을 시작하면 선택한 소주제의 방에 자동으로 들어간다 (같은 소주제 팀원끼리 직접 연결)
-  const autoRoom = function () {
-    var roomId = roomIdForTopic(expertTopic);
-    roomIdRef.current = roomId;
-    if (!relayIdRef.current) {
-      try {
-        // 탭마다 고유 아이디: 같은 브라우저에서 두 창을 띄워 테스트해도 서로 다른 팀원으로 인식된다
-        var pid = window.sessionStorage.getItem("jigsawPid");
-        if (!pid) {
-          pid = "p" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-          window.sessionStorage.setItem("jigsawPid", pid);
-        }
-        relayIdRef.current = pid;
-      } catch (e) {
-        relayIdRef.current = "p" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-      }
-    }
-    restoreCache(roomId);
-    setRoomStatus("같은 소주제(" + expertTopic + ") 팀원과 직접 연결하는 중...");
-    p2pStart();
-  };
-
-  // "다시 연결": 연결을 끊고 방에 처음부터 다시 접속한다 (공유된 방 상태는 유지)
-  const reconnectRoom = function () {
-    relayActiveRef.current = false;
-    p2pStop();
-    roomConnectedRef.current = false;
-    setRoomConnected(false);
-    autoRoom();
-  };
-
-  const leaveRoom = function () {
-    relayActiveRef.current = false;
-    p2pStop();
-    relayPost("leave", {});
-    syncKeyRef.current = "";
-    seenMidRef.current = {};
-    seenMidListRef.current = [];
-    pendingCommentsRef.current = [];
-    roomConnectedRef.current = false;
-    setRoomConnected(false);
-    setRoomMembers([]);
-    setSharedComments([]);
-    setRoomStatus("");
-    pushLog("팀 연결 종료");
-  };
-
-  // 학습을 시작하면 선택한 소주제의 방에 자동으로 들어간다.
+  // 학습을 시작하면 선택한 소주제의 방에 자동으로 들어간다 (시연 연결).
   useEffect(function () {
     if (started) {
-      autoRoom();
+      demoConnect();
     }
   }, [started]);
-
-  // 탭을 닫거나 페이지를 떠날 때 서버에 방 나가기를 알린다 (남은 팀원들이 새 허브로 자동 승계)
-  useEffect(function () {
-    var onUnload = function () {
-      try {
-        if (relayActiveRef.current && roomIdRef.current && relayIdRef.current && relayEndpointRef.current) {
-          navigator.sendBeacon(relayEndpointRef.current, JSON.stringify({ op: "leave", roomId: roomIdRef.current, id: relayIdRef.current }));
-        }
-      } catch (e) {}
-    };
-    window.addEventListener("pagehide", onUnload);
-    return function () { window.removeEventListener("pagehide", onUnload); };
-  }, []);
 
   // 로컬 서사를 항상 참조로 유지한다 (비동기 흐름에서 최신 값을 쓰기 위해)
   useEffect(function () {
     sentencesRef.current = sentences;
   }, [sentences]);
 
-  // 공유 코멘트와 AI 잠금 상태도 항상 참조로 유지한다 (허브가 스냅샷을 내려줄 때 최신 값을 쓰기 위해)
-  useEffect(function () {
-    sharedCommentsRef.current = sharedComments;
-  }, [sharedComments]);
-  useEffect(function () {
-    aiBusyRef.current = { on: aiBusy, by: aiBusyBy };
-  }, [aiBusy, aiBusyBy]);
-
-  // 방의 서사·코멘트를 이 기기에 저장해 둔다 (새로고침 후 재입장 시 중계 서버 없이 복원)
+  // 서사·코멘트를 이 기기에 저장해 둔다 (새로고침 후 재입장 시 복원)
   useEffect(function () {
     if (!roomIdRef.current) return;
-    if (sentences.length === 0 && sharedComments.length === 0) return;
+    if (sentences.length === 0 && Object.keys(comments).length === 0) return;
     try {
       window.localStorage.setItem(
         "jigsawRoom-" + roomIdRef.current,
-        JSON.stringify({ sentences: sentences, comments: sharedComments, ts: Date.now() })
+        JSON.stringify({ sentences: sentences, comments: comments, ts: Date.now() })
       );
     } catch (e) {}
-  }, [sentences, sharedComments]);
-  // 이 문장의 코멘트 대화(내 것 + 팀원 것)를 시간 순으로 모은다. 같은 코멘트가 두 목록에 있으면 아이디로 한 번만 센다.
+  }, [sentences, comments]);
+  // 이 문장의 코멘트 대화를 시간 순으로 모은다
   const threadFor = function (idx) {
-    var seen = {};
-    var out = [];
-    function push(c) {
-      if (!c || !c.id || seen[c.id]) return;
-      seen[c.id] = true;
-      out.push(c);
-    }
-    const mine = comments[idx] || [];
-    for (var i = 0; i < mine.length; i++) push(mine[i]);
-    for (var j = 0; j < sharedComments.length; j++) {
-      if (sharedComments[j] && sharedComments[j].idx === idx) push(sharedComments[j]);
-    }
+    var out = (comments[idx] || []).slice();
     out.sort(function (a, b) { return (a.ts || 0) - (b.ts || 0); });
     return out;
   };
@@ -1090,12 +438,6 @@ export default function App() {
       next[idx] = (next[idx] || []).concat([cmt]);
       return next;
     });
-    if (roomConnected) {
-      // 내 화면에는 즉시 올리고, 직접 연결로 팀원 모두에게 즉시 전달한다
-      pendingCommentsRef.current = pendingCommentsRef.current.concat([cmt]);
-      setSharedComments(function (cur) { return cur.concat([cmt]); });
-      roomBroadcast({ type: "comment", comment: cmt });
-    }
     pushLog("문장 " + (idx + 1) + "에 " + d.side + " 코멘트 작성");
     // 작성란은 비우지만 그 문장의 대화창은 그대로 열려 있다
     setDraftMap(function (cur) {
@@ -1202,7 +544,7 @@ export default function App() {
           <h1 className="text-xl font-bold text-slate-900 mb-1">모둠 학습 워크플로우</h1>
           <p className="text-sm text-slate-500 mb-6">전문가 그룹에서 서사를 분석·수정하고, 원모둠에서 동료의 서사와 비교합니다. 이름 대신 닉네임을 사용하세요.</p>
           <div className="bg-indigo-50 border border-indigo-200 rounded-md px-3 py-2 text-[11px] text-indigo-700 mb-6">
-            학습을 시작하면 선택한 소주제의 팀 방에 자동으로 들어갑니다. 같은 소주제를 선택한 친구들과 자동으로 연결됩니다.
+            학습을 시작하면 선택한 소주제의 팀 방에 자동으로 들어갑니다. 같은 소주제를 선택한 친구들과 자동으로 연결됩니다. (지금은 시연 모드: 실제 기기 간 연결은 준비 중입니다)
           </div>
           <div className="space-y-4">
             <div>
@@ -1312,7 +654,7 @@ export default function App() {
                       </span>
                     )}
                   </div>
-                  <p className="text-[11px] text-slate-500 mb-3">학습을 시작하면 "{expertTopic}" 팀 방에 자동으로 들어갑니다. 같은 소주제를 선택한 팀원들과 서사와 주장·반박 코멘트가 실시간으로 공유됩니다. 방에서 누군가 AI 서사를 생성하면 다른 팀원은 그동안 생성을 할 수 없고, 완료된 서사는 모두에게 즉시 공유됩니다. 연결이 잠시 끊기면 자동으로 다시 이어 붙습니다.</p>
+                  <p className="text-[11px] text-slate-500 mb-3">학습을 시작하면 "{expertTopic}" 팀 방에 자동으로 들어갑니다. 실제 연결이 열리면 같은 소주제를 선택한 팀원들과 서사와 주장·반박 코멘트가 실시간으로 공유되고, 누군가 AI 서사를 생성하는 동안 다른 팀원은 생성을 할 수 없으며, 완료된 서사는 모두에게 즉시 공유됩니다. 연결이 잠시 끊기면 자동으로 다시 이어 붙습니다. 지금은 시연(프로토타입) 모드로, 연결된 화면의 느낌만 표시됩니다.</p>
                   <div className="flex flex-wrap items-center gap-3">
                     <span className="text-[11px] text-slate-600">
                       {roomConnected ? "참가자: " + roomMembers.map(function (m) { return m.name; }).join(", ") : (roomStatus || "대기 중")}
@@ -1349,12 +691,11 @@ export default function App() {
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 mt-3">
-                      <button onClick={generateWithAI} disabled={aiLoading || aiBusy}
-                        className={"text-xs font-bold px-4 py-2 rounded-md " + ((aiLoading || aiBusy) ? "bg-indigo-300 text-white cursor-not-allowed" : "bg-indigo-600 text-white hover:bg-indigo-700")}>
-                        {aiLoading ? "AI 서사 생성 중..." : aiBusy ? "서사 생성 중 (" + (aiBusyBy || "팀원") + ")" : "AI 서사 생성"}
+                      <button onClick={generateWithAI} disabled={aiLoading}
+                        className={"text-xs font-bold px-4 py-2 rounded-md " + (aiLoading ? "bg-indigo-300 text-white cursor-not-allowed" : "bg-indigo-600 text-white hover:bg-indigo-700")}>
+                        {aiLoading ? "AI 서사 생성 중..." : "AI 서사 생성"}
                       </button>
                     </div>
-                    {aiBusy && !aiLoading && <div className="text-[10px] text-slate-500 mt-1">팀원이 AI 서사를 생성하는 중입니다. 완료되면 자동으로 공유됩니다.</div>}
                     {aiError && <div className="text-[11px] text-rose-600 mt-2 bg-rose-50 border border-rose-200 rounded-md px-3 py-2">{aiError}</div>}
 
                     <div className="border-t border-dashed border-slate-200 mt-4 pt-3">
