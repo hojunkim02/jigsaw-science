@@ -751,7 +751,7 @@ export default function App() {
                                             <span className={"text-[10px] font-bold px-1.5 py-0.5 rounded " + (cm.side === "주장" ? "bg-indigo-100 text-indigo-700" : "bg-amber-100 text-amber-700")}>{cm.side}</span>
                                             <span className="text-[10px] text-slate-400">{fmtTs(cm.ts)}</span>
                                           </div>
-                                          <div className="text-slate-700 break-words mt-0.5">{cm.text}</div>
+                                          <div className="text-slate-700 break-words whitespace-pre-wrap mt-0.5">{cm.text}</div>
                                         </div>
                                       );
                                     })}
@@ -806,7 +806,7 @@ export default function App() {
                         <div key={k} className="text-xs border-l-4 border-indigo-300 pl-3 py-1">
                           <div className="text-slate-800">문장 {idx + 1}: {sentences[idx]}</div>
                           {list.map(function (cm, i) {
-                            return <div key={i} className="text-slate-500">· {cm.side}: {cm.text}</div>;
+                            return <div key={i} className="text-slate-500 whitespace-pre-wrap">· {cm.side}: {cm.text}</div>;
                           })}
                         </div>
                       );
@@ -984,7 +984,7 @@ function DoneSummary(props) {
               <div key={x.idx} className="text-xs text-slate-700 border-l-4 border-indigo-200 pl-3 py-1 mb-1">
                 <div className="text-slate-500">문장 {x.idx + 1}: {sentences[x.idx]}</div>
                 {x.list.map(function (cm, i) {
-                  return <div key={i}>· {cm.author || "학생"} ({cm.side}): {cm.text}</div>;
+                  return <div key={i} className="whitespace-pre-wrap">· {cm.author || "학생"} ({cm.side}): {cm.text}</div>;
                 })}
               </div>
             );
@@ -1060,7 +1060,7 @@ function buildPdfHtml(p) {
     h += '<div style="font-size:12px;color:#222;padding-left:14px;line-height:1.6;">';
     for (var c = 0; c < th.length; c++) {
       var cm = th[c];
-      h += "<div>· " + esc(cm.author || "학생") + " [" + esc(cm.side) + "] " + esc(cm.text) + "</div>";
+      h += '<div style="white-space:pre-wrap;">· ' + esc(cm.author || "학생") + " [" + esc(cm.side) + "] " + esc(cm.text) + "</div>";
     }
     h += "</div></div>";
   }
