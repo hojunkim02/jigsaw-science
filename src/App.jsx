@@ -494,7 +494,7 @@ export default function App() {
       holder.innerHTML = buildPdfHtml({
         nickname: nickname, expertTopic: expertTopic, homeGroup: homeGroup,
         sentences: sentences, threads: threads, revision: revision,
-        peers: peers, commons: commons, diffs: diffs, reflection: reflection, log: log,
+        peers: peers, commons: commons, diffs: diffs, reflection: reflection,
       });
       document.body.appendChild(holder);
       var canvas = await html2canvasFn(holder, { scale: 2, backgroundColor: "#ffffff" });
@@ -525,7 +525,7 @@ export default function App() {
         var d = new Date();
         today = d.getFullYear() + "-" + ("0" + (d.getMonth() + 1)).slice(-2) + "-" + ("0" + d.getDate()).slice(-2);
       } catch (e) {}
-      pdf.save("직소학습지-" + (nickname || "학생") + "-" + today + ".pdf");
+      pdf.save("Jigsaw2-" + (nickname || "학생") + "-" + today + ".pdf");
       setSubmitted(true);
       pushLog("학습지 PDF 다운로드 완료");
     } catch (err) {
@@ -540,7 +540,7 @@ export default function App() {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
         <div className="max-w-md w-full bg-white border border-slate-200 rounded-lg p-8">
-          <div className="text-[11px] font-bold text-indigo-600 mb-1">직소(Jigsaw) 학습지</div>
+          <div className="text-[11px] font-bold text-indigo-600 mb-1">Jigsaw 2</div>
           <h1 className="text-xl font-bold text-slate-900 mb-1">모둠 학습 워크플로우</h1>
           <p className="text-sm text-slate-500 mb-6">전문가 그룹에서 서사를 분석·수정하고, 원모둠에서 동료의 서사와 비교합니다. 이름 대신 닉네임을 사용하세요.</p>
           <div className="bg-indigo-50 border border-indigo-200 rounded-md px-3 py-2 text-[11px] text-indigo-700 mb-6">
@@ -590,7 +590,7 @@ export default function App() {
       <div className="bg-white border-b border-slate-200 sticky top-0 z-10">
         <div className="max-w-3xl mx-auto px-4 py-3 flex items-center gap-3">
           <div className="flex-1">
-            <div className="text-[10px] font-bold text-indigo-600">직소(Jigsaw) 학습지</div>
+            <div className="text-[10px] font-bold text-indigo-600">Jigsaw 2</div>
             <div className="text-xs text-slate-500">{nickname || "학생"} · 현재 위치: <b className="text-slate-700">{nowGroup}</b></div>
           </div>
           <div className="text-xs text-slate-500">진행 {doneCount}/5</div>
@@ -928,7 +928,7 @@ export default function App() {
                   {pdfBusy ? "PDF 만드는 중..." : "PDF 다운로드"}
                 </button>
                 {pdfError && <div className="text-[11px] text-rose-600 mt-2 bg-rose-50 border border-rose-200 rounded-md px-3 py-2">{pdfError}</div>}
-                <div className="text-[11px] text-slate-400 mt-2">누르면 감상, 문장별 코멘트 대화, 수정 서사, 공통점·차이점, 활동 기록이 모두 담긴 학습지 PDF가 자동으로 내려받아집니다.</div>
+                <div className="text-[11px] text-slate-400 mt-2">누르면 감상, 문장별 코멘트 대화, 수정 서사, 공통점·차이점이 모두 담긴 학습지 PDF가 자동으로 내려받아집니다.</div>
               </div>
             )}
 
@@ -1028,8 +1028,7 @@ function buildPdfHtml(p) {
   }
   var h = "";
   h += '<div style="text-align:center;border-bottom:2px solid #333;padding-bottom:12px;">';
-  h += '<div style="font-size:12px;color:#666;">직소(Jigsaw) 학습지</div>';
-  h += '<div style="font-size:22px;font-weight:700;margin:4px 0;">모둠 학습 워크플로우</div>';
+  h += '<div style="font-size:16px;font-weight:700;margin:4px 0;">Jigsaw 2</div>';
   var today = "";
   try {
     var d = new Date();
@@ -1085,16 +1084,5 @@ function buildPdfHtml(p) {
   // 감상
   h += sec("6. 마무리 감상");
   h += '<div style="font-size:12.5px;line-height:1.7;white-space:pre-wrap;">' + (esc(p.reflection).length > 0 ? esc(p.reflection) : "없음") + "</div>";
-  // 활동 기록
-  h += sec("7. 활동 기록");
-  h += '<div style="font-size:11px;color:#555;line-height:1.6;">';
-  if (!p.log || p.log.length === 0) {
-    h += "기록 없음";
-  } else {
-    for (var l = p.log.length - 1; l >= 0; l--) {
-      h += "<div>" + esc(p.log[l].t) + " " + esc(p.log[l].msg) + "</div>";
-    }
-  }
-  h += "</div>";
   return h;
 }
