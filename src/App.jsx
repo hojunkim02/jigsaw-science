@@ -51,6 +51,21 @@ async function extractPdfText(arrayBuffer) {
   return out.replace(/\s+/g, " ").trim();
 }
 
+// 모델에 따라 content가 문자열(일반 모델) 또는 청크 배열(추론 모델, 예: GLM flash)로 온다.
+// 배열이면 type === "text" 청크만 이어붙여 최종 서사를 꺼낸다.
+function extractText(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    var out = "";
+    for (var i = 0; i < content.length; i++) {
+      var c = content[i];
+      if (c && c.type === "text" && typeof c.text === "string") { out += c.text; }
+    }
+    return out;
+  }
+  return "";
+}
+
 async function callMistralGenerate(endpoint, topic, material) {
   const sys = "너는 학습용 서사를 작성하는 글쓰기 도우미다. 제시된 자료를 바탕으로, 주어진 주제에 대한 서사를 한국어로 5~8문장의 한 문단으로 작성한다. 자료에 근거하되 이야기처럼 자연스럽게 이어지게 쓰고, 자료에 없는 세부 사실은 지어내지 않는다. 문장은 각각 완결된 문장으로 마침표로 끝낸다.";
   const user = "주제: " + (topic.trim() || "자료의 핵심 내용") + "\n\n자료:\n" + material;
@@ -69,13 +84,21 @@ async function callMistralGenerate(endpoint, topic, material) {
     }),
   });
   if (!res.ok) {
-    throw new Error("API 오류 (상태 " + res.status + ")");
+    var detail = "";
+    try {
+      const ej = await res.json();
+      if (ej && typeof ej.message === "string") { detail = " (" + ej.message + ")"; }
+      else if (ej && ej.error && typeof ej.error.message === "string") { detail = " (" + ej.error.message + ")"; }
+    } catch (e2) {}
+    throw new Error("API 오류 (상태 " + res.status + ")" + detail);
   }
   const data = await res.json();
-  if (!data.choices || !data.choices[0] || !data.choices[0].message || !data.choices[0].message.content) {
+  const msg = data.choices && data.choices[0] && data.choices[0].message ? data.choices[0].message : null;
+  const out = extractText(msg ? msg.content : "");
+  if (!out.trim()) {
     throw new Error("빈 응답");
   }
-  return data.choices[0].message.content;
+  return out;
 }
 
 // ---------- 팀 실시간 연결 (클라이언트 간 직접 통신, WebRTC DataChannel) ----------
@@ -158,6 +181,8 @@ export default function App() {
   const [material, setMaterial] = useState("");
   const [fileName, setFileName] = useState("");
   const [aiLoading, setAiLoading] = useState(false);
+  const [aiBusy, setAiBusy] = useState(false);       // 방 팀원이 서사를 생성 중인가
+  const [aiBusyBy, setAiBusyBy] = useState("");     // 생성 중인 팀원 이름
   const [aiError, setAiError] = useState("");
   const [apiEndpoint, setApiEndpoint] = useState(function () {
     // 1) 사용자가 직접 저장한 주소가 있으면 사용
@@ -181,6 +206,8 @@ export default function App() {
   const [sharedComments, setSharedComments] = useState([]);
   const [roomStatus, setRoomStatus] = useState("");
   const peerRef = useRef(null);
+  const roomRetryRef = useRef(0);
+  const connNameMapRef = useRef({});
   const connsRef = useRef([]);
   const hostConnRef = useRef(null);
   const sharedRef = useRef({ sentences: [], sharedComments: [], members: [] });
@@ -277,7 +304,21 @@ export default function App() {
       pushLog("자료 파일 불러옴: " + f.name + " (" + txt.length + "자)");
     }
   };
+  // 방 전체에 "서사 생성 중" 잠금 상태를 알린다 (이중 생성 방지)
+  const broadcastBusy = function (on) {
+    if (!roomConnected) return;
+    var msg = { type: "ai-loading", on: !!on, by: nickname || "학생" };
+    if (isHost) {
+      setAiBusy(!!on);
+      setAiBusyBy(on ? (nickname || "학생") : "");
+      connsRef.current.forEach(function (c) { try { c.send(msg); } catch (e) {} });
+    } else if (hostConnRef.current) {
+      try { hostConnRef.current.send(msg); } catch (e) {}
+    }
+  };
+
   const generateWithAI = async function () {
+    if (aiLoading || aiBusy) return;
     if (material.trim().length < 10) {
       setAiError("먼저 소스 자료를 넣어 주세요 (텍스트 붙여넣기 또는 파일 업로드).");
       return;
@@ -286,6 +327,7 @@ export default function App() {
       setAiError("AI 서버 주소를 찾을 수 없습니다. 배포된 사이트 주소로 접속해 주세요.");
       return;
     }
+    broadcastBusy(true);
     setAiLoading(true);
     setAiError("");
     try {
@@ -295,9 +337,14 @@ export default function App() {
       setSentences(ss);
       setComments({});
       setOpenSentence(null);
-      if (isHost && roomConnected) {
-        sharedRef.current.sentences = ss;
-        hostBroadcastState();
+      if (roomConnected) {
+        if (isHost) {
+          sharedRef.current.sentences = ss;
+          hostBroadcastState();
+        } else if (hostConnRef.current) {
+          // 참가자가 만든 서사도 방장을 거쳐 모두에게 공유된다
+          try { hostConnRef.current.send({ type: "narrative", text: out, sentences: ss, by: nickname || "학생" }); } catch (e) {}
+        }
       }
       pushLog("AI 서사 생성 완료 (" + ss.length + "문장)");
     } catch (err) {
@@ -311,6 +358,7 @@ export default function App() {
       }
     }
     setAiLoading(false);
+    broadcastBusy(false);
   };
 
   // ---------- 팀 실시간 액션 (방장: 중계 허브, 참가자: 방장과 직접 연결) ----------
@@ -321,9 +369,27 @@ export default function App() {
     });
   };
 
-  const hostHandleData = function (d) {
+  const hostRemoveConn = function (conn) {
+    connsRef.current = connsRef.current.filter(function (c) { return c !== conn; });
+    var name = connNameMapRef.current[conn.id];
+    if (name) {
+      delete connNameMapRef.current[conn.id];
+      sharedRef.current.members = sharedRef.current.members.filter(function (m) { return m.name !== name; });
+      setRoomMembers(sharedRef.current.members.slice());
+      // 끊긴 팀원이 서사 생성 중이었을 수 있으니 잠금을 푼다
+      setAiBusy(false);
+      setAiBusyBy("");
+      var unlock = { type: "ai-loading", on: false, by: "" };
+      connsRef.current.forEach(function (c) { try { c.send(unlock); } catch (e) {} });
+      pushLog("팀원 '" + name + "' 연결 종료");
+    }
+    hostBroadcastState();
+  };
+
+  const hostHandleData = function (d, conn) {
     if (!d || !d.type) return;
     if (d.type === "hello") {
+      if (conn) { connNameMapRef.current[conn.id] = d.name; }
       sharedRef.current.members = sharedRef.current.members.concat([{ name: d.name, topic: d.topic }]);
       setRoomMembers(sharedRef.current.members.slice());
       hostBroadcastState();
@@ -332,6 +398,29 @@ export default function App() {
       sharedRef.current.sharedComments = sharedRef.current.sharedComments.concat([d.comment]);
       setSharedComments(sharedRef.current.sharedComments.slice());
       hostBroadcastState();
+    } else if (d.type === "narrative") {
+      // 참가자가 생성한 서사도 방 전체에 공유한다
+      if (d.sentences && d.sentences.length > 0) {
+        sharedRef.current.sentences = d.sentences;
+        var key = d.sentences.join("\n");
+        if (key !== syncKeyRef.current) {
+          syncKeyRef.current = key;
+          setSentences(d.sentences.slice());
+          setRawText(d.text || d.sentences.join(" "));
+          setComments({});
+          setOpenSentence(null);
+          pushLog("팀원 '" + (d.by || "학생") + "'의 서사를 받아 문장 " + d.sentences.length + "개 동기화");
+        }
+        hostBroadcastState();
+      }
+    } else if (d.type === "ai-loading") {
+      setAiBusy(!!d.on);
+      setAiBusyBy(d.on ? (d.by || "") : "");
+      // 보낸 사람 외의 모든 팀원에게 전달한다
+      connsRef.current.forEach(function (c) {
+        if (conn && c === conn) return;
+        try { c.send({ type: "ai-loading", on: !!d.on, by: d.by }); } catch (e) {}
+      });
     }
   };
 
@@ -350,10 +439,26 @@ export default function App() {
           setRawText(hostSentences.join(" "));
           setComments({});
           setOpenSentence(null);
-          pushLog("방장의 서사를 받아 문장 " + hostSentences.length + "개 동기화");
+          pushLog("방의 서사를 받아 문장 " + hostSentences.length + "개 동기화");
         }
       }
+    } else if (d.type === "ai-loading") {
+      setAiBusy(!!d.on);
+      setAiBusyBy(d.on ? (d.by || "") : "");
     }
+  };
+
+  // 방 연결 실패 시 자동 재시도 (최대 3회)
+  const roomRetry = function (reason) {
+    roomRetryRef.current += 1;
+    if (roomRetryRef.current >= 3) {
+      roomRetryRef.current = 0;
+      setRoomStatus(reason + " 자동 재시도에도 연결하지 못했습니다. '다시 연결' 버튼을 눌러 주세요.");
+      return;
+    }
+    setRoomStatus(reason + " 자동으로 다시 시도합니다 (" + roomRetryRef.current + "/3)...");
+    pushLog("방 연결 재시도: " + reason);
+    setTimeout(function () { autoRoom(); }, 1500);
   };
 
   const becomeHost = function (roomId) {
@@ -362,10 +467,21 @@ export default function App() {
         setRoomStatus("이 환경에서는 실시간 연결 모듈을 불러올 수 없습니다. Netlify에 배포한 뒤 사용해 주세요.");
         return;
       }
+      var opened = false;
+      var peer = null;
       try {
-        var peer = new window.Peer(roomId);
+        peer = new window.Peer(roomId);
         peerRef.current = peer;
+        var watchdog = setTimeout(function () {
+          if (!opened) {
+            try { peer.destroy(); } catch (e2) {}
+            roomRetry("방 개설이 지연되어.");
+          }
+        }, 10000);
         peer.on("open", function () {
+          opened = true;
+          clearTimeout(watchdog);
+          roomRetryRef.current = 0;
           setIsHost(true);
           setRoomConnected(true);
           setRoomStatus("");
@@ -376,23 +492,27 @@ export default function App() {
         peer.on("connection", function (conn) {
           connsRef.current = connsRef.current.concat([conn]);
           conn.on("open", function () { hostBroadcastState(); });
-          conn.on("data", hostHandleData);
-          conn.on("close", function () {
-            connsRef.current = connsRef.current.filter(function (c) { return c !== conn; });
-            hostBroadcastState();
-          });
+          conn.on("data", function (d) { hostHandleData(d, conn); });
+          conn.on("error", function () { hostRemoveConn(conn); });
+          conn.on("close", function () { hostRemoveConn(conn); });
         });
         peer.on("error", function (e) {
           if (e && e.type === "unavailable-id") {
             // 누군가 이미 이 소주제 방의 방장이다: 참가자로 접속한다
+            if (opened) return;
+            opened = true;
+            clearTimeout(watchdog);
             try { peer.destroy(); } catch (e2) {}
             connectAsMember(roomId);
-          } else {
-            setRoomStatus("방 연결 실패: " + (e && e.type ? e.type : "오류"));
+          } else if (!opened) {
+            opened = true;
+            clearTimeout(watchdog);
+            try { peer.destroy(); } catch (e2) {}
+            roomRetry("방 개설 실패(" + (e && e.type ? e.type : "오류") + ").");
           }
         });
       } catch (e) {
-        setRoomStatus("방 연결 실패");
+        roomRetry("방 개설 실패.");
       }
     });
   };
@@ -403,13 +523,26 @@ export default function App() {
         setRoomStatus("이 환경에서는 실시간 연결 모듈을 불러올 수 없습니다. Netlify에 배포한 뒤 사용해 주세요.");
         return;
       }
+      var settled = false;
+      var watchdog = null;
+      var peer = null;
+      var fail = function (reason) {
+        if (settled) return;
+        settled = true;
+        if (watchdog) { clearTimeout(watchdog); }
+        try { if (peer) { peer.destroy(); } } catch (e2) {}
+        roomRetry(reason);
+      };
       try {
-        var peer = new window.Peer();
+        peer = new window.Peer();
         peerRef.current = peer;
         peer.on("open", function () {
           var conn = peer.connect(roomId, { reliable: true });
           hostConnRef.current = conn;
           conn.on("open", function () {
+            settled = true;
+            if (watchdog) { clearTimeout(watchdog); }
+            roomRetryRef.current = 0;
             setIsHost(false);
             setRoomConnected(true);
             setRoomStatus("");
@@ -417,23 +550,31 @@ export default function App() {
             pushLog("소주제 방 자동 참가");
           });
           conn.on("data", memberHandleData);
+          conn.on("error", function () { fail("연결 오류."); });
           conn.on("close", function () {
+            if (!settled) { fail("연결이 끊어져."); return; }
             setRoomConnected(false);
             setRoomStatus("방장과의 연결이 끊어졌습니다. '다시 연결'을 누르면 자동으로 다시 맺습니다.");
           });
+          watchdog = setTimeout(function () {
+            if (!settled) { fail("연결이 늦어져."); }
+          }, 10000);
         });
         peer.on("error", function (e) {
           var t = e && e.type ? e.type : "";
           if (t === "peer-unavailable") {
             // 아직 이 소주제의 방이 없다: 내가 방장이 된다
+            if (settled) return;
+            settled = true;
+            if (watchdog) { clearTimeout(watchdog); }
             try { peer.destroy(); } catch (e2) {}
             becomeHost(roomId);
           } else {
-            setRoomStatus("연결 실패: " + (t || "오류"));
+            fail("연결 실패(" + (t || "오류") + ").");
           }
         });
       } catch (e) {
-        setRoomStatus("연결 실패");
+        fail("연결 실패.");
       }
     });
   };
@@ -451,8 +592,10 @@ export default function App() {
     connsRef.current.forEach(function (c) { try { c.close(); } catch (e) {} });
     try { if (peerRef.current) { peerRef.current.destroy(); } } catch (e) {}
     connsRef.current = [];
+    connNameMapRef.current = {};
     hostConnRef.current = null;
     peerRef.current = null;
+    roomRetryRef.current = 0;
     sharedRef.current = { sentences: [], sharedComments: [], members: [] };
     syncKeyRef.current = "";
     setIsHost(false);
@@ -623,7 +766,7 @@ export default function App() {
                       </span>
                     )}
                   </div>
-                  <p className="text-[11px] text-slate-500 mb-3">학습을 시작하면 "{expertTopic}" 팀 방에 자동으로 들어갑니다. 같은 소주제를 선택한 팀원들과 서사와 주장·반박 코멘트가 실시간으로 공유됩니다. 먼저 들어온 사람이 방장이 되고, 방장의 화면이 기준이 됩니다.</p>
+                  <p className="text-[11px] text-slate-500 mb-3">학습을 시작하면 "{expertTopic}" 팀 방에 자동으로 들어갑니다. 같은 소주제를 선택한 팀원들과 서사와 주장·반박 코멘트가 실시간으로 공유됩니다. 방에서 누군가 AI 서사를 생성하면 다른 팀원은 그동안 생성을 할 수 없고, 완료된 서사는 모두에게 자동 공유됩니다. 연결이 끊기면 "다시 연결"로 자동 재접속됩니다.</p>
                   <div className="flex flex-wrap items-center gap-3">
                     <span className="text-[11px] text-slate-600">
                       {roomConnected ? "참가자: " + roomMembers.map(function (m) { return m.name; }).join(", ") : (roomStatus || "대기 중")}
@@ -660,11 +803,12 @@ export default function App() {
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 mt-3">
-                      <button onClick={generateWithAI} disabled={aiLoading}
-                        className={"text-xs font-bold px-4 py-2 rounded-md " + (aiLoading ? "bg-indigo-300 text-white cursor-not-allowed" : "bg-indigo-600 text-white hover:bg-indigo-700")}>
-                        {aiLoading ? "AI 서사 생성 중..." : "AI 서사 생성"}
+                      <button onClick={generateWithAI} disabled={aiLoading || aiBusy}
+                        className={"text-xs font-bold px-4 py-2 rounded-md " + ((aiLoading || aiBusy) ? "bg-indigo-300 text-white cursor-not-allowed" : "bg-indigo-600 text-white hover:bg-indigo-700")}>
+                        {aiLoading ? "AI 서사 생성 중..." : aiBusy ? "서사 생성 중 (" + (aiBusyBy || "팀원") + ")" : "AI 서사 생성"}
                       </button>
                     </div>
+                    {aiBusy && !aiLoading && <div className="text-[10px] text-slate-500 mt-1">팀원이 AI 서사를 생성하는 중입니다. 완료되면 자동으로 공유됩니다.</div>}
                     {aiError && <div className="text-[11px] text-rose-600 mt-2 bg-rose-50 border border-rose-200 rounded-md px-3 py-2">{aiError}</div>}
 
                     <div className="border-t border-dashed border-slate-200 mt-4 pt-3">
