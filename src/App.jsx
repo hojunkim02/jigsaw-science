@@ -138,7 +138,9 @@ function roomIdForTopic(topic) {
     var d = new Date();
     day = "-" + d.getFullYear() + ("0" + (d.getMonth() + 1)).slice(-2) + ("0" + d.getDate()).slice(-2);
   } catch (e) {}
-  return "jigsaw-" + roomHash((topic || "소주제") + day);
+  // 앞뒤 공백·연속 공백은 같은 소주제로 본다 (조금만 달라도 다른 방이 되는 것을 막는다)
+  var t = ((topic || "소주제") + "").trim().replace(/\s+/g, " ");
+  return "jigsaw-" + roomHash(t + day);
 }
 
 const STEPS = [
@@ -207,6 +209,7 @@ export default function App() {
   const [roomStatus, setRoomStatus] = useState("");
   const peerRef = useRef(null);
   const roomRetryRef = useRef(0);
+  const roomIdRef = useRef("");
   const connNameMapRef = useRef({});
   const connsRef = useRef([]);
   const hostConnRef = useRef(null);
@@ -448,17 +451,29 @@ export default function App() {
     }
   };
 
-  // 방 연결 실패 시 자동 재시도 (최대 3회)
+  // 방 연결 실패 시 자동 재시도 (최대 3회). 2번째부터는 방장 역할도 번갈아 시도해 유령 방이나 늦은 방장에 대비한다.
   const roomRetry = function (reason) {
+    // 이전 시도에서 남은 연결을 먼저 정리한다 (공유된 방 상태는 그대로 둔다)
+    try { if (hostConnRef.current) { hostConnRef.current.close(); } } catch (e) {}
+    connsRef.current.forEach(function (c) { try { c.close(); } catch (e) {} });
+    try { if (peerRef.current) { peerRef.current.destroy(); } } catch (e) {}
+    connsRef.current = [];
+    connNameMapRef.current = {};
+    hostConnRef.current = null;
+    peerRef.current = null;
+    setRoomConnected(false);
     roomRetryRef.current += 1;
-    if (roomRetryRef.current >= 3) {
+    if (roomRetryRef.current > 3) {
       roomRetryRef.current = 0;
       setRoomStatus(reason + " 자동 재시도에도 연결하지 못했습니다. '다시 연결' 버튼을 눌러 주세요.");
       return;
     }
     setRoomStatus(reason + " 자동으로 다시 시도합니다 (" + roomRetryRef.current + "/3)...");
     pushLog("방 연결 재시도: " + reason);
-    setTimeout(function () { autoRoom(); }, 1500);
+    var useHost = roomRetryRef.current >= 2;
+    setTimeout(function () {
+      if (useHost) { becomeHost(roomIdRef.current); } else { connectAsMember(roomIdRef.current); }
+    }, 1500);
   };
 
   const becomeHost = function (roomId) {
@@ -485,8 +500,18 @@ export default function App() {
           setIsHost(true);
           setRoomConnected(true);
           setRoomStatus("");
-          sharedRef.current = { sentences: sentences.slice(), sharedComments: [], members: [{ name: nickname || "학생", topic: expertTopic }] };
-          setRoomMembers(sharedRef.current.members.slice());
+          // 이미 공유된 방 상태가 있으면 그대로 이어받는다 (방장이 바뀌어도 서사·코멘트가 사라지지 않게)
+          var cur = sharedRef.current;
+          var members = (cur.members || []).slice();
+          var me = nickname || "학생";
+          var hasMe = members.some(function (m) { return m.name === me; });
+          if (!hasMe) { members = members.concat([{ name: me, topic: expertTopic }]); }
+          sharedRef.current = {
+            sentences: (cur.sentences && cur.sentences.length > 0) ? cur.sentences : sentences.slice(),
+            sharedComments: (cur.sharedComments || []).slice(),
+            members: members,
+          };
+          setRoomMembers(members.slice());
           pushLog("소주제 방 개설 · 같은 소주제를 선택한 팀원이 자동으로 들어옵니다");
         });
         peer.on("connection", function (conn) {
@@ -496,18 +521,30 @@ export default function App() {
           conn.on("error", function () { hostRemoveConn(conn); });
           conn.on("close", function () { hostRemoveConn(conn); });
         });
+        peer.on("disconnected", function () {
+          // 시그널링 서버와 끊기면 스스로 다시 붙는다 (방장이 오래 대기할 때 새 팀원이 못 들어오는 것을 막는다)
+          try { peer.reconnect(); } catch (e2) {}
+        });
         peer.on("error", function (e) {
           if (e && e.type === "unavailable-id") {
-            // 누군가 이미 이 소주제 방의 방장이다: 참가자로 접속한다
-            if (opened) return;
-            opened = true;
+            // 누군가 이 소주제 방의 방장이다: 참가자로 접속한다
             clearTimeout(watchdog);
             try { peer.destroy(); } catch (e2) {}
+            peerRef.current = null;
+            connsRef.current = [];
+            connNameMapRef.current = {};
+            if (opened) {
+              // 내가 방장이었는데 아이디를 다른 사람이 이어받았다: 그 방에 참가자로 다시 붙는다
+              opened = false;
+              setIsHost(false);
+              setRoomConnected(false);
+            }
             connectAsMember(roomId);
           } else if (!opened) {
             opened = true;
             clearTimeout(watchdog);
             try { peer.destroy(); } catch (e2) {}
+            peerRef.current = null;
             roomRetry("방 개설 실패(" + (e && e.type ? e.type : "오류") + ").");
           }
         });
@@ -550,15 +587,24 @@ export default function App() {
             pushLog("소주제 방 자동 참가");
           });
           conn.on("data", memberHandleData);
-          conn.on("error", function () { fail("연결 오류."); });
+          conn.on("error", function () {
+            if (!settled) { fail("연결 오류."); return; }
+            setRoomStatus("방장과의 연결에 문제가 생겼습니다. 자동으로 다시 연결합니다...");
+            roomRetry("방장과의 연결 오류.");
+          });
           conn.on("close", function () {
             if (!settled) { fail("연결이 끊어져."); return; }
-            setRoomConnected(false);
-            setRoomStatus("방장과의 연결이 끊어졌습니다. '다시 연결'을 누르면 자동으로 다시 맺습니다.");
+            // 방장이 탭을 닫거나 나갔으면 자동으로 다시 방을 찾는다 (이 과정에서 방장 역할을 이어받을 수도 있다)
+            setRoomStatus("방장과의 연결이 끊어졌습니다. 자동으로 다시 연결합니다...");
+            roomRetry("방장과의 연결이 끊어져.");
           });
           watchdog = setTimeout(function () {
             if (!settled) { fail("연결이 늦어져."); }
           }, 10000);
+        });
+        peer.on("disconnected", function () {
+          // 시그널링 서버와 끊기면 스스로 다시 붙는다
+          try { peer.reconnect(); } catch (e2) {}
         });
         peer.on("error", function (e) {
           var t = e && e.type ? e.type : "";
@@ -581,10 +627,25 @@ export default function App() {
 
   // 학습을 시작하면 선택한 소주제의 방에 자동으로 들어간다 (방이 없으면 방장이 된다)
   const autoRoom = function () {
-    if (roomConnected) return;
     var roomId = roomIdForTopic(expertTopic);
+    roomIdRef.current = roomId;
     setRoomStatus("같은 소주제(" + expertTopic + ")의 팀 방을 찾는 중...");
     connectAsMember(roomId);
+  };
+
+  // "다시 연결": 남은 연결을 정리하고 방을 처음부터 다시 찾는다 (공유된 방 상태는 유지)
+  const reconnectRoom = function () {
+    try { if (hostConnRef.current) { hostConnRef.current.close(); } } catch (e) {}
+    connsRef.current.forEach(function (c) { try { c.close(); } catch (e) {} });
+    try { if (peerRef.current) { peerRef.current.destroy(); } } catch (e) {}
+    connsRef.current = [];
+    connNameMapRef.current = {};
+    hostConnRef.current = null;
+    peerRef.current = null;
+    roomRetryRef.current = 0;
+    setIsHost(false);
+    setRoomConnected(false);
+    autoRoom();
   };
 
   const leaveRoom = function () {
@@ -612,6 +673,19 @@ export default function App() {
       autoRoom();
     }
   }, [started]);
+
+  // 탭을 닫거나 새로고침할 때 피어를 즉시 정리한다 (방 아이디가 서버에 남아 다음 팀원의 참가를 막는 것을 방지)
+  useEffect(function () {
+    var h = function () {
+      try { if (peerRef.current) { peerRef.current.destroy(); } } catch (e) {}
+    };
+    window.addEventListener("pagehide", h);
+    window.addEventListener("beforeunload", h);
+    return function () {
+      window.removeEventListener("pagehide", h);
+      window.removeEventListener("beforeunload", h);
+    };
+  }, []);
   const addComment = function (idx) {
     if (!draftText.trim()) return;
     const cmt = { idx: idx, side: draftSide, text: draftText, author: nickname || "학생" };
@@ -766,7 +840,7 @@ export default function App() {
                       </span>
                     )}
                   </div>
-                  <p className="text-[11px] text-slate-500 mb-3">학습을 시작하면 "{expertTopic}" 팀 방에 자동으로 들어갑니다. 같은 소주제를 선택한 팀원들과 서사와 주장·반박 코멘트가 실시간으로 공유됩니다. 방에서 누군가 AI 서사를 생성하면 다른 팀원은 그동안 생성을 할 수 없고, 완료된 서사는 모두에게 자동 공유됩니다. 연결이 끊기면 "다시 연결"로 자동 재접속됩니다.</p>
+                  <p className="text-[11px] text-slate-500 mb-3">학습을 시작하면 "{expertTopic}" 팀 방에 자동으로 들어갑니다. 같은 소주제를 선택한 팀원들과 서사와 주장·반박 코멘트가 실시간으로 공유됩니다. 방에서 누군가 AI 서사를 생성하면 다른 팀원은 그동안 생성을 할 수 없고, 완료된 서사는 모두에게 자동 공유됩니다. 연결이 끊기면 자동으로 다시 이어 붙습니다.</p>
                   <div className="flex flex-wrap items-center gap-3">
                     <span className="text-[11px] text-slate-600">
                       {roomConnected ? "참가자: " + roomMembers.map(function (m) { return m.name; }).join(", ") : (roomStatus || "대기 중")}
@@ -774,7 +848,7 @@ export default function App() {
                     {roomConnected ? (
                       <button onClick={leaveRoom} className="text-[11px] font-bold text-rose-600 border border-rose-200 px-3 py-1.5 rounded-md hover:border-rose-400">연결 끊기</button>
                     ) : (
-                      <button onClick={autoRoom} className="text-[11px] font-bold bg-white text-slate-600 border border-slate-300 px-3 py-1.5 rounded-md hover:border-indigo-400">다시 연결</button>
+                      <button onClick={reconnectRoom} className="text-[11px] font-bold bg-white text-slate-600 border border-slate-300 px-3 py-1.5 rounded-md hover:border-indigo-400">다시 연결</button>
                     )}
                   </div>
                 </div>
