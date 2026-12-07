@@ -101,9 +101,9 @@ async function callMistralGenerate(endpoint, topic, material) {
   return out;
 }
 
-// ---------- 팀 실시간 연결 (여러분의 Netlify 함수가 중계) ----------
-// 모든 학생은 서버에 자기 상태를 기록하고 짧은 간격으로 폴링한다.
-// 방장(첫 입장자)이 방 상태를 모두에게 뿌린다. 별도의 설정·입장 코드는 필요 없다.
+// ---------- 팀 실시간 연결 (팀원 간 브라우저 직접 연결, WebRTC) ----------
+// 같은 소주제를 선택한 학생끼리 브라우저끼리 직접 연결되어 서사·코멘트를 주고받는다.
+// 별도의 설정·입장 코드는 필요 없다.
 
 function roomHash(str) {
   var h = 5381;
@@ -146,24 +146,31 @@ function stamp() {
 }
 
 // ---------- P2P 직접 연결 (WebRTC) 시작 ----------
-// 같은 방의 팀원과 브라우저끼리 직접 데이터 통로를 여는 계층. 연결되면 메시지가
-// 즉시(0.1초 안쪽) 전달된다. 연결이 안 되면 서버 중계(롱폴링)만으로 계속 동작한다.
+// 팀원끼리 브라우저 직접 데이터 통로(WebRTC)로만 동기화하는 계층. 서버 중계는 쓰지 않는다.
 //
 // 연결 규칙 (동시 입장 경합을 결정적으로 해결한다):
 // - 방의 허브 역할을 할 "방장 피어" 아이디는 h-방아이디 하나뿐이다.
-// - 모두가 처음에 방장 아이디를 선점해 본다. 따로 상의하지 않아도 PeerJS 서버가
-//   딱 한 명에게만 아이디를 주고, 나머지는 "이미 사용 중" 오류를 받는다.
-// - 아이디를 얻은 사람이 허브가 되고, 나머지는 자동으로 허브에 클라이언트로 접속한다.
-// - 허브가 연결을 끊으면 남은 사람들이 다시 선점 경쟁을 해서 새 허브가 나온다.
+// - 모두가 처음에 방장 아이디를 선점해 본다. 시그널링 서버가 딱 한 명에게만 아이디를
+//   주고, 나머지는 "이미 사용 중" 오류를 받아 자동으로 클라이언트가 된다.
+// - 허브는 팀원 목록과 방 상태(서사·코멘트·생성 잠금)를 관리한다. 새 팀원이 들어오면
+//   웰컴 메시지로 지나온 내용 전체를 한 번에 내려준다.
+// - 허브가 사라지면 남은 사람들이 다시 선점 경쟁을 해서 새 허브가 나온다.
+//
+// 안정성 규칙 (상태 깜박임의 원인이었던 과잉 재접속을 막는다):
+// - 시그널링 서버의 일시 오류로 데이터 통로가 살아있을 때는 연결을 끊지 않는다.
+// - 재시도 간격은 0.4초에서 최대 8초까지 지수적으로 늘리고, 연결이 되면 되돌린다.
+// - 4초마다 서로 핑을 보내고 16초 이상 응답이 없는 연결만 끊고 다시 잇는다.
 function makeP2P(ctx) {
   var PeerCtor = ctx.Peer;
   var hostId = "h-" + ctx.roomId;
   var myId = ctx.myId;
+  var myName = ctx.name || "학생";
   var onMsg = ctx.onMsg || function () {};
-  var log = ctx.log || function () {};
+  var onMembers = ctx.onMembers || function () {};
+  var onSnapshot = ctx.onSnapshot || function () {};
   var onStatus = ctx.onStatus || function () {};
-  var retryMs = typeof ctx.retryMs === "number" ? ctx.retryMs : 2500;
-  var openTimeoutMs = typeof ctx.openTimeoutMs === "number" ? ctx.openTimeoutMs : 8000;
+  var log = ctx.log || function () {};
+  var getState = ctx.getState || function () { return {}; };
 
   var gen = 0;
   var stopped = false;
@@ -171,55 +178,150 @@ function makeP2P(ctx) {
   var hostPeer = null;
   var clientPeer = null;
   var clientConn = null;
-  var hostConns = [];
+  var hostConns = [];       // [{conn, name, helloed, lastSeen}]
   var retryTimer = null;
+  var watchdogTimer = null;
+  var retryDelay = 400;
   var status = "off";
+  var hubLastSeen = 0;
 
-  function setStatus(s) { status = s; try { onStatus(s); } catch (e) {} }
+  function setStatus(s) {
+    if (status === s) return;
+    status = s;
+    try { onStatus(s); } catch (e) {}
+  }
   function destroyPeer(p) { if (!p) return; try { p.destroy(); } catch (e) {} }
   function destroyAll() {
     destroyPeer(hostPeer); hostPeer = null;
     destroyPeer(clientPeer); clientPeer = null;
-    clientConn = null; hostConns = []; amHost = false;
-  }
-  function sendTo(connList, payload) {
-    for (var i = 0; i < connList.length; i++) {
-      try { if (connList[i] && connList[i].open) connList[i].send(payload); } catch (e) {}
-    }
-  }
-  // 내가 방장(허브)일 때: 받은 메시지를 보낸 사람 빼고 다른 팀원에게도 전달한다
-  function relayToOthers(fromConn, payload) {
-    var others = [];
-    for (var i = 0; i < hostConns.length; i++) {
-      if (hostConns[i] !== fromConn && hostConns[i].open) others.push(hostConns[i]);
-    }
-    sendTo(others, payload);
-  }
-  function handleData(d, fromConn) {
-    if (!d || !d.from || !d.body) return;
-    try { onMsg(d.from, d.body); } catch (e) {}
-    if (amHost) relayToOthers(fromConn, d);
-  }
-  function dropConn(conn) {
-    var i = hostConns.indexOf(conn);
-    if (i >= 0) hostConns.splice(i, 1);
-    if (conn === clientConn) { clientConn = null; scheduleReconnect(); }
-  }
-  function wireConn(conn) {
-    try { conn.on("data", function (d) { handleData(d, conn); }); } catch (e) {}
-    try { conn.on("close", function () { dropConn(conn); }); } catch (e) {}
-    try { conn.on("error", function () { dropConn(conn); }); } catch (e) {}
-  }
-  function scheduleReconnect() {
-    if (stopped || retryTimer) return;
-    setStatus("off");
+    clientConn = null;
+    hostConns = [];
     amHost = false;
+    hubLastSeen = 0;
+  }
+  function liveConnCount() {
+    var n = 0;
+    for (var i = 0; i < hostConns.length; i++) { if (hostConns[i] && hostConns[i].conn.open) n += 1; }
+    return n;
+  }
+  function noteSuccess() { retryDelay = 400; }
+
+  // ---- 재시도: 지수 증가 + 무작위 지터. 연결이 성공하면 초기값으로 되돌린다 ----
+  function scheduleRetry() {
+    if (stopped || retryTimer) return;
+    if (!amHost && !(clientConn && clientConn.open)) setStatus("off");
+    var d = retryDelay + Math.floor(Math.random() * Math.max(1, retryDelay / 2));
+    retryDelay = Math.min(retryDelay * 2, 8000);
     retryTimer = setTimeout(function () {
       retryTimer = null;
       if (!stopped) tryHost();
-    }, retryMs);
+    }, d);
   }
-  // 1단계: 방장 아이디 선점 시도
+
+  // ---- 허브 역할 ----
+  function snapshotState() {
+    var s = {};
+    try { s = getState() || {}; } catch (e) {}
+    return { sentences: s.sentences || [], comments: s.comments || [], aiBusy: !!s.aiBusy, aiBusyBy: s.aiBusyBy || "" };
+  }
+  function hubSendTo(entry, payload) {
+    try { if (entry && entry.conn.open) entry.conn.send(payload); } catch (e) {}
+  }
+  function hubBroadcast(payload, exclude) {
+    for (var i = 0; i < hostConns.length; i++) {
+      if (hostConns[i] !== exclude) hubSendTo(hostConns[i], payload);
+    }
+  }
+  function memberNames() {
+    var names = [myName];
+    for (var i = 0; i < hostConns.length; i++) {
+      if (hostConns[i].helloed) names.push(hostConns[i].name);
+    }
+    return names;
+  }
+  function pushMembers() {
+    var payload = { v: 1, kind: "members", members: memberNames() };
+    hubBroadcast(payload);
+    try { onMembers(payload.members); } catch (e) {}
+  }
+  function removeHubConn(entry) {
+    var i = hostConns.indexOf(entry);
+    if (i >= 0) hostConns.splice(i, 1);
+    pushMembers();
+  }
+  function wireHubConn(entry) {
+    var conn = entry.conn;
+    conn.on("data", function (d) {
+      entry.lastSeen = Date.now();
+      if (!d || !d.kind) return;
+      if (d.kind === "hello") {
+        entry.helloed = true;
+        entry.name = (typeof d.name === "string" && d.name.trim()) ? d.name.trim().slice(0, 40) : "학생";
+        hubSendTo(entry, { v: 1, kind: "welcome", state: snapshotState() });
+        pushMembers();
+        log("직접 연결: '" + entry.name + "' 팀원 입장");
+      } else if (d.kind === "msg" && d.body) {
+        try { onMsg(d.from, d.body); } catch (e) {}
+        hubBroadcast(d, entry);
+      }
+    });
+    conn.on("close", function () { removeHubConn(entry); });
+    conn.on("error", function () { removeHubConn(entry); });
+  }
+
+  // ---- 클라이언트 역할 ----
+  function wireClientConn(conn) {
+    conn.on("open", function () {
+      if (stopped) return;
+      hubLastSeen = Date.now();
+      noteSuccess();
+      setStatus("on");
+      try { conn.send({ v: 1, kind: "hello", name: myName }); } catch (e) {}
+    });
+    conn.on("data", function (d) {
+      hubLastSeen = Date.now();
+      if (!d || !d.kind) return;
+      if (d.kind === "welcome" && d.state) {
+        try { onSnapshot(d.state); } catch (e) {}
+        log("직접 연결: 방 상태를 받아 동기화 (늦게 와도 지나온 내용 확인)");
+      } else if (d.kind === "members" && d.members) {
+        try { onMembers(d.members); } catch (e) {}
+      } else if (d.kind === "msg" && d.body) {
+        try { onMsg(d.from, d.body); } catch (e) {}
+      }
+    });
+    conn.on("close", function () {
+      if (clientConn === conn) { clientConn = null; scheduleRetry(); }
+    });
+    conn.on("error", function () {
+      if (clientConn === conn) { clientConn = null; scheduleRetry(); }
+    });
+  }
+
+  // ---- 생존 확인: 4초마다 핑, 16초 무응답이면 정리한다 ----
+  function watchdog() {
+    if (stopped) return;
+    var now = Date.now();
+    if (amHost) {
+      hubBroadcast({ v: 1, kind: "ping" });
+      for (var i = hostConns.length - 1; i >= 0; i--) {
+        var entry = hostConns[i];
+        if (!entry.conn.open || now - entry.lastSeen > 16000) {
+          try { entry.conn.close(); } catch (e) {}
+          removeHubConn(entry);
+        }
+      }
+    } else if (clientConn && clientConn.open) {
+      try { clientConn.send({ v: 1, kind: "ping" }); } catch (e) {}
+      if (hubLastSeen && now - hubLastSeen > 16000) {
+        try { clientConn.close(); } catch (e) {}
+        clientConn = null;
+        scheduleRetry();
+      }
+    }
+  }
+
+  // ---- 1단계: 방장(허브) 아이디 선점 시도 ----
   function tryHost() {
     if (stopped) return;
     setStatus("connecting");
@@ -230,13 +332,17 @@ function makeP2P(ctx) {
     p.on("open", function () {
       if (stopped || myGen !== gen) { destroyPeer(p); return; }
       amHost = true;
+      noteSuccess();
       setStatus("on");
-      log("직접 연결: 방장(허브) 담당 · 팀원 접속 대기");
+      pushMembers();
+      log("직접 연결: 방 허브 담당 · 팀원 접속 대기");
     });
     p.on("connection", function (conn) {
       if (stopped || myGen !== gen) { try { conn.close(); } catch (e) {} return; }
-      hostConns.push(conn);
-      wireConn(conn);
+      if (!amHost) return;
+      var entry = { conn: conn, name: "학생", helloed: false, lastSeen: Date.now() };
+      hostConns.push(entry);
+      wireHubConn(entry);
     });
     p.on("error", function (err) {
       if (stopped || myGen !== gen) return;
@@ -246,66 +352,78 @@ function makeP2P(ctx) {
         destroyPeer(p);
         if (hostPeer === p) hostPeer = null;
         tryClient();
-      } else {
-        // 네트워크·서버 문제: 잠시 후 재시도 (그동안 서버 중계가 동작한다)
-        destroyPeer(p);
-        if (hostPeer === p) hostPeer = null;
-        scheduleReconnect();
+        return;
       }
+      // 시그널링 일시 오류: 데이터 통로가 살아 있으면 끊지 않는다 (깜박임 방지)
+      if (amHost && liveConnCount() > 0) { log("직접 연결: 시그널링 일시 오류 · 연결 유지"); return; }
+      destroyPeer(p);
+      if (hostPeer === p) hostPeer = null;
+      scheduleRetry();
     });
   }
-  // 2단계: 방장에게 클라이언트로 접속
+
+  // ---- 2단계: 방장에게 클라이언트로 접속 ----
   function tryClient() {
     if (stopped) return;
     setStatus("connecting");
     var myGen = gen;
     var p = new PeerCtor(myId + "-" + Math.random().toString(36).slice(2, 8), {});
     clientPeer = p;
-    var myConn = null;
-    var openTimer = null;
     p.on("open", function () {
       if (stopped || myGen !== gen) { destroyPeer(p); return; }
       var conn = p.connect(hostId, { reliable: true });
       clientConn = conn;
-      myConn = conn;
-      wireConn(conn);
-      // 방장이 응답하지 않는 경우(비정상 종료로 흔적만 남은 경우) 무한 대기하지 않게 타임아웃
-      openTimer = setTimeout(function () {
+      wireClientConn(conn);
+      // 허브가 응답하지 않으면(비정상 종료로 흔적만 남은 경우) 무한 대기하지 않게 타임아웃
+      setTimeout(function () {
         if (stopped || myGen !== gen) return;
-        if (clientConn !== myConn || myConn.open) return;
-        log("직접 연결: 응답이 없어 잠시 후 다시 시도한다");
-        clientConn = null; myConn = null;
-        destroyPeer(p);
-        if (clientPeer === p) clientPeer = null;
-        scheduleReconnect();
-      }, openTimeoutMs);
-      conn.on("open", function () {
-        if (openTimer) { clearTimeout(openTimer); openTimer = null; }
-        if (stopped || myGen !== gen) return;
-        setStatus("on");
-        log("직접 연결: 팀원과 WebRTC 데이터 통로 연결됨");
-      });
+        if (clientConn === conn && !conn.open) {
+          log("직접 연결: 허브 응답 없음 · 재시도");
+          clientConn = null;
+          destroyPeer(p);
+          if (clientPeer === p) clientPeer = null;
+          scheduleRetry();
+        }
+      }, 8000);
     });
     p.on("error", function (err) {
-      if (openTimer) { clearTimeout(openTimer); openTimer = null; }
       if (stopped || myGen !== gen) return;
-      if (myConn) { if (clientConn === myConn) clientConn = null; myConn = null; }
+      var t = err && err.type;
+      if (t === "peer-unavailable") {
+        // 허브가 사라졌다: 내가 허브 후보로 다시 나선다
+        destroyPeer(p);
+        if (clientPeer === p) clientPeer = null;
+        tryHost();
+        return;
+      }
+      // 시그널링 일시 오류가 나도 데이터 통로가 살아 있으면 끊지 않는다
+      if (clientConn && clientConn.open) { log("직접 연결: 시그널링 일시 오류 · 연결 유지"); return; }
       destroyPeer(p);
       if (clientPeer === p) clientPeer = null;
-      scheduleReconnect();
+      scheduleRetry();
     });
   }
+
   return {
-    start: function () { stopped = false; gen += 1; destroyAll(); tryHost(); },
+    start: function () {
+      stopped = false;
+      gen += 1;
+      destroyAll();
+      retryDelay = 400;
+      if (!watchdogTimer) watchdogTimer = setInterval(watchdog, 4000);
+      tryHost();
+    },
     stop: function () {
-      stopped = true; gen += 1;
+      stopped = true;
+      gen += 1;
       if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+      if (watchdogTimer) { clearInterval(watchdogTimer); watchdogTimer = null; }
       destroyAll();
       setStatus("off");
     },
     broadcast: function (body) {
-      var payload = { from: myId, body: body };
-      if (amHost) { sendTo(hostConns, payload); return true; }
+      var payload = { v: 1, kind: "msg", from: myId, body: body };
+      if (amHost) { hubBroadcast(payload); return hostConns.length > 0; }
       if (clientConn && clientConn.open) {
         try { clientConn.send(payload); return true; } catch (e) { return false; }
       }
@@ -313,6 +431,7 @@ function makeP2P(ctx) {
     },
     status: function () { return status; },
     isHost: function () { return amHost; },
+    members: function () { return memberNames(); },
   };
 }
 // ---------- P2P 직접 연결 (WebRTC) 끝 ----------
@@ -355,46 +474,25 @@ export default function App() {
     } catch (err2) {}
     return "";
   });
-  // 팀 실시간 연결 상태 (소주제 기반 자동 방 · 서버 중계)
-  const [isHost, setIsHost] = useState(false);
+  // 팀 실시간 연결 상태 (소주제 기반 자동 방 · 팀원 간 직접 연결)
   const [roomConnected, setRoomConnected] = useState(false);
   const [roomMembers, setRoomMembers] = useState([]);
   const [sharedComments, setSharedComments] = useState([]);
   const [roomStatus, setRoomStatus] = useState("");
   const roomIdRef = useRef("");
-  const relayIdRef = useRef("");
+  const relayIdRef = useRef("");       // 내 P2P 아이디 (탭마다 고유)
   const relayActiveRef = useRef(false);
-  const relayGenRef = useRef(0);
-  const relayBackoffRef = useRef(0);
   const relaySeqRef = useRef(0);
-  const seenMidRef = useRef({});          // 이미 적용한 메시지 식별자 (P2P+서버 이중 전달 중복 제거)
+  const seenMidRef = useRef({});          // 이미 적용한 메시지 식별자 (중복 수신 제거)
   const seenMidListRef = useRef([]);      // 식별자 보존 순서 (오래된 것부터 정리)
   const p2pRef = useRef(null);            // P2P 직접 연결 계층
-  const [p2pStatus, setP2pStatus] = useState("off"); // off(서버 중계만) | connecting | on(직접 연결)
-  const pendingCommentsRef = useRef([]);  // 방금 보내서 아직 서버 목록에 올라오지 않은 내 코멘트
-  const hostIdRef = useRef("");
-  const lastHostStateRef = useRef(0);     // 방장이 마지막으로 상태를 뿌린 시각
-  const lastActivityRef = useRef(0);      // 마지막으로 메시지를 주고받은 시각
-  const presenceCountRef = useRef(-1);
-  const isHostRef = useRef(false);
+  const [p2pStatus, setP2pStatus] = useState("off"); // off | connecting | on
+  const pendingCommentsRef = useRef([]);  // 보낸 직후 아직 화면 목록에 못 올라간 내 코멘트
   const roomConnectedRef = useRef(false);
   const sentencesRef = useRef([]);
-  const sharedRef = useRef({ sentences: [], sharedComments: [], members: [] });
+  const sharedCommentsRef = useRef([]);   // 허브가 새 팀원에게 내려줄 코멘트 목록 (최신 값 보관)
+  const aiBusyRef = useRef({ on: false, by: "" });
   const syncKeyRef = useRef("");
-  // 팀 방 중계 서버 주소: 배포된 사이트에서는 같은 주소의 함수를 자동으로 사용한다
-  const relayEndpoint = (function () {
-    try {
-      var saved = window.localStorage.getItem("jigsawRelayEndpoint");
-      if (saved) return saved;
-    } catch (err) {}
-    try {
-      var h = window.location.hostname;
-      if (h && h !== "localhost" && h.indexOf("127.0.0.1") === -1) {
-        return window.location.origin + "/.netlify/functions/rooms";
-      }
-    } catch (err2) {}
-    return "";
-  })();
 
   // 단계 2: 수정 서사
   const [revision, setRevision] = useState("");
@@ -454,9 +552,9 @@ export default function App() {
     setSentences(ss);
     setComments({});
     setOpenSentence(null);
-    if (isHost && roomConnected) {
-      sharedRef.current.sentences = ss;
-      hostSendState();
+    if (roomConnected) {
+      // 문장 나누기 결과를 방 전체에 직접 전달한다 (붙여넣은 서사로 시작해도 팀원이 따라온다)
+      roomBroadcast({ type: "narrative", text: rawText, sentences: ss, by: nickname || "학생" });
     }
     pushLog("서사를 문장 단위로 나눔 (" + ss.length + "문장)");
   };
@@ -490,11 +588,7 @@ export default function App() {
   // 방 전체에 "서사 생성 중" 잠금 상태를 알린다 (이중 생성 방지)
   const broadcastBusy = function (on) {
     if (!roomConnected) return;
-    if (isHost) {
-      setAiBusy(!!on);
-      setAiBusyBy(on ? (nickname || "학생") : "");
-    }
-    relayBroadcast({ type: "ai-loading", on: !!on, by: nickname || "학생" });
+    roomBroadcast({ type: "ai-loading", on: !!on, by: nickname || "학생" });
   };
 
   const generateWithAI = async function () {
@@ -518,13 +612,8 @@ export default function App() {
       setComments({});
       setOpenSentence(null);
       if (roomConnected) {
-        if (isHost) {
-          sharedRef.current.sentences = ss;
-          hostSendState();
-        } else {
-          // 참가자가 만든 서사도 방장을 거쳐 모두에게 공유된다
-          relayBroadcast({ type: "narrative", text: out, sentences: ss, by: nickname || "학생" });
-        }
+        // 만든 서사를 방 전체에 직접 전달한다 (허브가 모든 팀원에게 즉시 뿌린다)
+        roomBroadcast({ type: "narrative", text: out, sentences: ss, by: nickname || "학생" });
       }
       pushLog("AI 서사 생성 완료 (" + ss.length + "문장)");
     } catch (err) {
@@ -541,85 +630,88 @@ export default function App() {
     broadcastBusy(false);
   };
 
-  // ---------- 팀 실시간 액션 (서버 중계 방식) ----------
-  // 방장: 방 상태 전체를 모두에게 뿌린다 (완전 상태 동기화라 한 번 받으면 모두 같아진다)
-  const hostSendState = function () {
-    if (!relayActiveRef.current || !isHostRef.current) return;
-    relayBroadcast({ type: "state", state: { sentences: sharedRef.current.sentences, members: sharedRef.current.members } });
-    lastHostStateRef.current = Date.now();
-  };
-
-  // 서버에 요청 하나를 보낸다 (join/poll/send/leave)
-  const relayPost = function (op, extra) {
-    var payload = Object.assign({ op: op, roomId: roomIdRef.current, id: relayIdRef.current }, extra || {});
-    return fetch(relayEndpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
-    }).then(function (res) {
-      if (!res.ok) { throw new Error("HTTP " + res.status); }
-      return res.json();
-    });
-  };
-
-  // 방의 모든 팀원에게 메시지를 뿌린다: P2P 직접 연결이 열려 있으면 즉시 전달하고,
-  // 항상 서버 중계로도 함께 보낸다 (코멘트 방 기록 보존 + 직접 연결이 끊긴 팀원 전달)
-  const relayBroadcast = function (body) {
+  // ---------- 팀 실시간 액션 (팀원 간 직접 연결) ----------
+  // 방 전체에 메시지를 뿌린다. 허브를 통해 모든 팀원에게 즉시 전달된다.
+  const roomBroadcast = function (body) {
     if (!relayActiveRef.current) return;
     relaySeqRef.current += 1;
     var b = Object.assign({}, body, {
       seq: Date.now() * 1000 + (relaySeqRef.current % 1000),
       mid: relayIdRef.current + "-" + Date.now().toString(36) + "-" + relaySeqRef.current,
     });
-    lastActivityRef.current = Date.now();
     try { if (p2pRef.current) { p2pRef.current.broadcast(b); } } catch (e) {}
-    try { relayPost("send", { body: b }).catch(function () {}); } catch (e) {}
   };
 
-  // P2P 직접 연결 시작: 팀원과 WebRTC 통로가 열리면 메시지가 즉시 간다.
-  // 브라우저가 라이브러리를 못 불러왔거나 연결이 안 되면 서버 중계만으로 계속 동작한다.
+  // P2P 직접 연결 시작/중지
   const p2pStop = function () {
     if (p2pRef.current) { try { p2pRef.current.stop(); } catch (e) {} }
     p2pRef.current = null;
     setP2pStatus("off");
+    roomConnectedRef.current = false;
+    setRoomConnected(false);
   };
   const p2pStart = function () {
     var PeerCtor = null;
     try { PeerCtor = window.Peer; } catch (e) {}
-    if (!PeerCtor || !roomIdRef.current || !relayIdRef.current) return;
+    if (!PeerCtor || !roomIdRef.current || !relayIdRef.current) {
+      setRoomStatus("직접 연결 라이브러리를 불러오지 못했습니다. 인터넷 연결을 확인한 뒤 다시 연결을 눌러 주세요.");
+      return;
+    }
     p2pStop();
+    relayActiveRef.current = true;
     try {
       p2pRef.current = makeP2P({
         roomId: roomIdRef.current,
         myId: relayIdRef.current,
+        name: nickname || "학생",
         Peer: PeerCtor,
         onMsg: ingest,
+        onMembers: function (names) {
+          setRoomMembers(names.map(function (n) { return { name: n, topic: expertTopic }; }));
+        },
+        onSnapshot: applySnapshot,
+        onStatus: function (s) {
+          setP2pStatus(s);
+          var nowOn = s === "on";
+          if (nowOn !== roomConnectedRef.current) {
+            roomConnectedRef.current = nowOn;
+            setRoomConnected(nowOn);
+            if (nowOn) {
+              setRoomStatus("");
+              pushLog("직접 연결됨 · 같은 소주제 팀원과 즉시 동기화");
+            } else if (relayActiveRef.current) {
+              setRoomStatus("연결이 끊겼습니다. 자동으로 다시 이어 붙는 중...");
+            }
+          }
+        },
         log: pushLog,
-        onStatus: setP2pStatus,
+        getState: function () {
+          return { sentences: sentencesRef.current, comments: sharedCommentsRef.current, aiBusy: aiBusyRef.current.on, aiBusyBy: aiBusyRef.current.by };
+        },
       });
       p2pRef.current.start();
     } catch (e) { p2pRef.current = null; }
   };
 
-  // 방장이 뿌린 서사 상태를 내 화면에 적용한다 (코멘트는 서버가 따로 내려주므로 여기서 다루지 않는다)
-  const applyHostState = function (state) {
-    sharedRef.current = {
-      sentences: (state && state.sentences) || [],
-      members: (state && state.members) || [],
-      sharedComments: sharedRef.current.sharedComments,
-    };
-    setRoomMembers(((state && state.members) || []).slice());
-    var hostSentences = (state && state.sentences) || [];
-    if (hostSentences.length > 0) {
-      var key = hostSentences.join("\n");
+  // 허브가 내려준 방 상태 스냅샷을 적용한다 (늦게 입장해도 지나온 서사·코멘트·잠금을 모두 본다)
+  const applySnapshot = function (state) {
+    var ss = (state && state.sentences) || [];
+    if (ss.length > 0) {
+      var key = ss.join("\n");
       if (key !== syncKeyRef.current) {
         syncKeyRef.current = key;
-        setSentences(hostSentences.slice());
-        setRawText(hostSentences.join(" "));
+        setSentences(ss.slice());
+        setRawText(ss.join(" "));
         setComments({});
         setOpenSentence(null);
-        pushLog("방의 서사를 받아 문장 " + hostSentences.length + "개 동기화");
+        pushLog("방의 서사를 받아 문장 " + ss.length + "개 동기화");
       }
+    }
+    var list = (state && state.comments) || [];
+    if (list.length > 0) { applyRoomComments(list); }
+    if (state && state.aiBusy) {
+      setAiBusy(true);
+      setAiBusyBy(state.aiBusyBy || "");
     }
   };
 
@@ -657,8 +749,18 @@ export default function App() {
     setSharedComments(out);
   };
 
-  // 메시지 하나를 적용한다. P2P(직접 연결)와 서버 중계 양쪽으로 같은 메시지가 올 수 있어서
-  // 메시지 식별자(mid)로 중복을 걸러낸다.
+  // 팀원이 보낸 코멘트 하나를 지금 목록에 이어 붙인다 (P2P로 즉시 도착했을 때)
+  const applyIncomingComment = function (cmt) {
+    if (!cmt || !cmt.id) return;
+    setSharedComments(function (cur) {
+      for (var i = 0; i < cur.length; i++) { if (cur[i].id === cmt.id) return cur; }
+      var out = cur.concat([cmt]);
+      out.sort(function (a, b) { return (a.ts || 0) - (b.ts || 0); });
+      return out;
+    });
+  };
+
+  // 메시지 하나를 적용한다 (같은 메시지가 두 번 올 수 있어 식별자 mid로 중복을 걸러낸다)
   const ingest = function (from, body) {
     if (!body || !body.type) return;
     if (body.mid) {
@@ -670,112 +772,42 @@ export default function App() {
         for (var i = 0; i < old.length; i++) { delete seenMidRef.current[old[i]]; }
       }
     }
-    if (body.type === "state" && body.state) {
-      // 현재 방장이 뿌린 상태만 적용한다 (방장이 바뀌는 순간의 옛 상태는 무시)
-      if (!hostIdRef.current || from === hostIdRef.current) { applyHostState(body.state); }
-    } else if (body.type === "narrative") {
+    if (body.type === "narrative") {
       if (body.sentences && body.sentences.length > 0) {
         applyNarrative(body.text, body.sentences, body.by || "학생");
-        if (isHostRef.current) {
-          sharedRef.current.sentences = body.sentences;
-          hostSendState();
-        }
       }
+    } else if (body.type === "comment" && body.comment) {
+      // 팀원의 코멘트를 즉시 화면에 붙인다
+      applyIncomingComment(body.comment);
     } else if (body.type === "ai-loading") {
       setAiBusy(!!body.on);
       setAiBusyBy(body.on ? (body.by || "") : "");
     }
-    lastActivityRef.current = Date.now();
   };
 
-  // poll로 받은 메시지들을 순서대로 적용한다
-  const applyMsgs = function (msgs) {
-    (msgs || []).forEach(function (m) {
-      if (!m || !m.from || !m.body) return;
-      ingest(m.from, m.body);
-    });
-  };
-
-  // 멤버 목록 갱신: 방장(첫 입장자)이 누구인지 정하고, 필요하면 상태를 다시 뿌린다
-  const applyPresence = function (members) {
-    var prevCount = presenceCountRef.current;
-    presenceCountRef.current = members.length;
-    setRoomMembers(members.map(function (m) { return { name: m.name, topic: m.topic }; }));
-    if (members.length === 0) return;
-    var nowHost = members[0].id === relayIdRef.current;
-    var wasHost = isHostRef.current;
-    if (nowHost !== wasHost) {
-      isHostRef.current = nowHost;
-      setIsHost(nowHost);
-      if (nowHost) { pushLog("같은 소주제 방의 방장입니다 (첫 입장자) · 방 상태를 모두에게 공유"); }
-    }
-    if (nowHost && (nowHost !== wasHost || members.length !== prevCount)) {
-      // 방장이 되었거나 멤버 구성이 바뀌었다: 완전 상태를 다시 뿌린다
-      var cur = sharedRef.current;
-      sharedRef.current = {
-        sentences: (cur.sentences && cur.sentences.length > 0) ? cur.sentences : sentencesRef.current.slice(),
-        sharedComments: (cur.sharedComments || []).slice(),
-        members: members.map(function (m) { return { name: m.name, topic: m.topic }; }),
-      };
-      hostSendState();
-    }
-  };
-
-  // 폴링 한 번: 심박을 보내고 기다린다. 서버는 새 소식(메시지·코멘트·멤버 변동)이 생기면 즉시,
-  // 아니면 최대 8초 후에 응답한다. 덕분에 요청 수는 줄고 전달 속도는 실시간에 가깝다.
-  const pollOnce = function (gen) {
-    if (!relayActiveRef.current || relayGenRef.current !== gen) return;
-    relayPost("poll", { wait: 8000 }).then(function (r) {
-      if (!relayActiveRef.current || relayGenRef.current !== gen) return;
-      if (r && r.rejoin) {
-        // 심박이 한참 끊겨 내 기록이 만료되었다: 다시 입장한다
-        relayGenRef.current += 1;
-        relayJoin(roomIdRef.current);
-        return;
+  // 새로고침 등으로 다시 들어왔을 때, 이 기기에 저장해 둔 방 기록(서사·코멘트)을 복원한다
+  const restoreCache = function (roomId) {
+    try {
+      var raw = window.localStorage.getItem("jigsawRoom-" + roomId);
+      if (!raw) return;
+      var data = JSON.parse(raw);
+      if (data && data.sentences && data.sentences.length > 0 && sentencesRef.current.length === 0) {
+        syncKeyRef.current = data.sentences.join("\n");
+        setSentences(data.sentences.slice());
+        setRawText(data.sentences.join(" "));
+        setComments({});
+        setOpenSentence(null);
+        pushLog("이 기기에 저장된 방 서사를 복원함 (" + data.sentences.length + "문장)");
       }
-      relayBackoffRef.current = 0;
-      hostIdRef.current = (r && r.hostId) || "";
-      if (!roomConnectedRef.current) {
-        roomConnectedRef.current = true;
-        setRoomConnected(true);
-        setRoomStatus("");
-        pushLog("소주제 방 연결됨 · 같은 소주제 팀원과 자동으로 동기화");
+      if (data && data.comments && data.comments.length > 0) {
+        applyRoomComments(data.comments);
       }
-      applyPresence((r && r.members) || []);
-      applyMsgs((r && r.msgs) || []);
-      if (r && r.comments) { applyRoomComments(r.comments); }
-      if (isHostRef.current && Date.now() - lastHostStateRef.current > 15000) {
-        hostSendState();
-      }
-      scheduleNext(gen, 0);
-    }).catch(function () {
-      if (!relayActiveRef.current || relayGenRef.current !== gen) return;
-      relayBackoffRef.current += 1;
-      if (relayBackoffRef.current > 5) {
-        // 끊긴 채로 오래 지나도 포기하지 않고 계속 시도한다 (네트워크가 돌아오면 자동 회복)
-        roomConnectedRef.current = false;
-        setRoomConnected(false);
-        setRoomStatus("서버와 연결이 끊겼습니다. 연결이 돌아오면 자동으로 다시 붙습니다...");
-        scheduleNext(gen, 8000);
-        return;
-      }
-      setRoomStatus("연결이 불안정해 자동으로 다시 시도합니다 (" + relayBackoffRef.current + "/5)...");
-      scheduleNext(gen, 1000 * relayBackoffRef.current);
-    });
+    } catch (e) {}
   };
 
-  // 다음 폴링 예약: 요청 간 간격만 짧게 둔다 (실제 대기는 서버가 롱폴링으로 처리)
-  const scheduleNext = function (gen, forceDelay) {
-    var delay = forceDelay || 250;
-    setTimeout(function () { pollOnce(gen); }, delay);
-  };
-
-  // 방에 입장한다 (재접속이면 첫 입장 순서는 그대로 유지된다)
-  const relayJoin = function (roomId) {
-    if (!relayEndpoint) {
-      setRoomStatus("배포된 사이트 주소로 접속하면 팀 연결이 자동으로 켜집니다.");
-      return;
-    }
+  // 학습을 시작하면 선택한 소주제의 방에 자동으로 들어간다 (같은 소주제 팀원끼리 직접 연결)
+  const autoRoom = function () {
+    var roomId = roomIdForTopic(expertTopic);
     roomIdRef.current = roomId;
     if (!relayIdRef.current) {
       try {
@@ -790,61 +822,28 @@ export default function App() {
         relayIdRef.current = "p" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
       }
     }
-    relayActiveRef.current = true;
-    relayGenRef.current += 1;
-    var gen = relayGenRef.current;
-    setRoomStatus("같은 소주제(" + expertTopic + ")의 팀 방에 접속하는 중...");
-    relayPost("join", { name: nickname || "학생", topic: expertTopic }).then(function () {
-      if (!relayActiveRef.current || relayGenRef.current !== gen) return;
-      relayBackoffRef.current = 0;
-      p2pStart();
-      pollOnce(gen);
-    }).catch(function () {
-      if (!relayActiveRef.current || relayGenRef.current !== gen) return;
-      relayBackoffRef.current += 1;
-      if (relayBackoffRef.current > 5) {
-        setRoomStatus("방에 접속하지 못했습니다. 계속 자동으로 시도합니다...");
-        setTimeout(function () { relayJoin(roomId); }, 8000);
-        return;
-      }
-      setRoomStatus("방 접속이 지연되어 자동으로 다시 시도합니다 (" + relayBackoffRef.current + "/5)...");
-      setTimeout(function () { relayJoin(roomId); }, 1000 * relayBackoffRef.current);
-    });
+    restoreCache(roomId);
+    setRoomStatus("같은 소주제(" + expertTopic + ") 팀원과 직접 연결하는 중...");
+    p2pStart();
   };
 
-  // 학습을 시작하면 선택한 소주제의 방에 자동으로 들어간다 (첫 입장자가 방장이 된다)
-  const autoRoom = function () {
-    relayJoin(roomIdForTopic(expertTopic));
-  };
-
-  // "다시 연결": 폴링을 끊고 방에 처음부터 다시 접속한다 (공유된 방 상태는 유지)
+  // "다시 연결": 연결을 끊고 방에 처음부터 다시 접속한다 (공유된 방 상태는 유지)
   const reconnectRoom = function () {
     relayActiveRef.current = false;
     p2pStop();
-    relayGenRef.current += 1;
-    relayBackoffRef.current = 0;
     roomConnectedRef.current = false;
-    isHostRef.current = false;
-    setIsHost(false);
     setRoomConnected(false);
     autoRoom();
   };
 
   const leaveRoom = function () {
     relayActiveRef.current = false;
-    relayGenRef.current += 1;
     p2pStop();
-    try { relayPost("leave", {}).catch(function () {}); } catch (e) {}
-    sharedRef.current = { sentences: [], sharedComments: [], members: [] };
     syncKeyRef.current = "";
     seenMidRef.current = {};
     seenMidListRef.current = [];
     pendingCommentsRef.current = [];
-    hostIdRef.current = "";
-    presenceCountRef.current = -1;
-    isHostRef.current = false;
     roomConnectedRef.current = false;
-    setIsHost(false);
     setRoomConnected(false);
     setRoomMembers([]);
     setSharedComments([]);
@@ -859,31 +858,30 @@ export default function App() {
     }
   }, [started]);
 
-  // 로컬 서사를 항상 참조로 유지한다 (방장 승계 등 비동기 흐름에서 최신 값을 쓰기 위해)
+  // 로컬 서사를 항상 참조로 유지한다 (비동기 흐름에서 최신 값을 쓰기 위해)
   useEffect(function () {
     sentencesRef.current = sentences;
   }, [sentences]);
 
-  // 탭을 닫거나 새로고침할 때 서버에 즉시 퇴장을 알린다 (멤버 목록에 남지 않게)
+  // 공유 코멘트와 AI 잠금 상태도 항상 참조로 유지한다 (허브가 스냅샷을 내려줄 때 최신 값을 쓰기 위해)
   useEffect(function () {
-    var h = function () {
-      if (!relayActiveRef.current || !relayIdRef.current || !roomIdRef.current || !relayEndpoint) return;
-      try {
-        var payload = JSON.stringify({ op: "leave", roomId: roomIdRef.current, id: relayIdRef.current });
-        if (navigator.sendBeacon) {
-          navigator.sendBeacon(relayEndpoint, new Blob([payload], { type: "application/json" }));
-        } else {
-          fetch(relayEndpoint, { method: "POST", headers: { "Content-Type": "application/json" }, body: payload, keepalive: true }).catch(function () {});
-        }
-      } catch (e) {}
-    };
-    window.addEventListener("pagehide", h);
-    window.addEventListener("beforeunload", h);
-    return function () {
-      window.removeEventListener("pagehide", h);
-      window.removeEventListener("beforeunload", h);
-    };
-  }, []);
+    sharedCommentsRef.current = sharedComments;
+  }, [sharedComments]);
+  useEffect(function () {
+    aiBusyRef.current = { on: aiBusy, by: aiBusyBy };
+  }, [aiBusy, aiBusyBy]);
+
+  // 방의 서사·코멘트를 이 기기에 저장해 둔다 (새로고침 후 재입장 시 중계 서버 없이 복원)
+  useEffect(function () {
+    if (!roomIdRef.current) return;
+    if (sentences.length === 0 && sharedComments.length === 0) return;
+    try {
+      window.localStorage.setItem(
+        "jigsawRoom-" + roomIdRef.current,
+        JSON.stringify({ sentences: sentences, comments: sharedComments, ts: Date.now() })
+      );
+    } catch (e) {}
+  }, [sentences, sharedComments]);
   const addComment = function (idx) {
     if (!draftText.trim()) return;
     const cmt = { id: "c" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7), idx: idx, side: draftSide, text: draftText, author: nickname || "학생", ts: Date.now() };
@@ -894,10 +892,10 @@ export default function App() {
       return next;
     });
     if (roomConnected) {
-      // 내 화면에는 즉시 올리고, 서버가 방 기록으로 보관해 전원에게 (롱폴링으로 즉시) 전달한다
+      // 내 화면에는 즉시 올리고, 직접 연결로 팀원 모두에게 즉시 전달한다
       pendingCommentsRef.current = pendingCommentsRef.current.concat([cmt]);
       setSharedComments(function (cur) { return cur.concat([cmt]); });
-      relayBroadcast({ type: "comment", comment: cmt });
+      roomBroadcast({ type: "comment", comment: cmt });
     }
     pushLog("문장 " + (idx + 1) + "에 " + draftSide + " 코멘트 작성");
     setDraftText("");
@@ -1030,17 +1028,12 @@ export default function App() {
                   <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
                     <div className="text-sm font-bold text-slate-900">팀 실시간 연결</div>
                     {roomConnected && (
-                      <span className="text-[10px] font-bold text-emerald-600 bg-emerald-50 rounded-full px-2 py-0.5">
-                        {(isHost ? "방장 · " : "") + expertTopic + " · " + roomMembers.length + "명"}
-                      </span>
-                    )}
-                    {roomConnected && (
-                      <span className={"text-[10px] font-bold rounded-full px-2 py-0.5 " + (p2pStatus === "on" ? "text-indigo-600 bg-indigo-50" : "text-slate-500 bg-slate-100")}>
-                        {p2pStatus === "on" ? "직접 연결 ✓ 즉시 전달" : (p2pStatus === "connecting" ? "직접 연결 시도 중 · 서버 중계 병행" : "서버 중계 · 안전 모드")}
+                      <span className="text-[10px] font-bold text-indigo-600 bg-indigo-50 rounded-full px-2 py-0.5">
+                        직접 연결 ✓ 즉시 전달 · {expertTopic} · {roomMembers.length}명
                       </span>
                     )}
                   </div>
-                  <p className="text-[11px] text-slate-500 mb-3">학습을 시작하면 "{expertTopic}" 팀 방에 자동으로 들어갑니다. 같은 소주제를 선택한 팀원들과 서사와 주장·반박 코멘트가 자동으로 공유됩니다. 가능하면 팀원끼리 직접 연결(WebRTC)로 즉시 전달하고, 직접 연결이 안 되는 환경에서는 서버 중계로 자동 전환됩니다 (기능은 동일). 방에서 누군가 AI 서사를 생성하면 다른 팀원은 그동안 생성을 할 수 없고, 완료된 서사는 모두에게 자동 공유됩니다. 연결이 끊기면 자동으로 다시 이어 붙습니다.</p>
+                  <p className="text-[11px] text-slate-500 mb-3">학습을 시작하면 "{expertTopic}" 팀 방에 자동으로 들어갑니다. 같은 소주제를 선택한 팀원들과 서사와 주장·반박 코멘트가 실시간으로 공유됩니다. 방에서 누군가 AI 서사를 생성하면 다른 팀원은 그동안 생성을 할 수 없고, 완료된 서사는 모두에게 즉시 공유됩니다. 연결이 잠시 끊기면 자동으로 다시 이어 붙습니다.</p>
                   <div className="flex flex-wrap items-center gap-3">
                     <span className="text-[11px] text-slate-600">
                       {roomConnected ? "참가자: " + roomMembers.map(function (m) { return m.name; }).join(", ") : (roomStatus || "대기 중")}
