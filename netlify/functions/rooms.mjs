@@ -3,30 +3,27 @@
 // 동작 방식:
 // - 학생 기기는 자기 상태(멤버)를 서버에 기록하고 2~3초 간격으로 poll 한다 (심박 겸 메시지 수신).
 // - 같은 소주제를 선택한 학생은 같은 방(roomId)에 자동으로 모인다.
-// - 서버는 "살아있는 멤버 목록"과 "각자에게 온 편지"를 전달할 뿐, 게임 규칙은 클라이언트가 정한다.
+// - 서버는 "살아있는 멤버 목록"과 "각자에게 온 편지"를 전달할 뿐, 규칙은 클라이언트가 정한다.
 // - 방장(첫 입장자, joinTs가 가장 빠른 사람)이 방 상태를 모두에게 브로드캐스트한다.
-// - 저장소: Netlify Blobs(배포 환경). 라이브러리가 없으면 메모리(로컬 테스트).
+// - 저장소: Netlify Blobs(배포 환경). 라이브러리를 못 불러오면 메모리(로컬 테스트).
 //
 // 엔드포인트: https://<내사이트>.netlify.app/.netlify/functions/rooms
-// 모든 요청/응답은 JSON POST.
+//   POST join  { roomId, id, name, topic }   방 입장(또는 재접속). 첫 입장 순서는 유지된다.
+//   POST poll  { roomId, id }                심박 + 멤버 목록 + 받은 메시지 수신(읽은 것은 서버에서 지움)
+//   POST send  { roomId, id, body }          방의 모든 살아있는 멤버에게 body 브로드캐스트 (자기 자신 제외)
+//   POST leave { roomId, id }                방 나가기 (탭 닫기 시 sendBeacon으로도 호출됨)
+//   GET                                      서버 자가진단 (저장소 상태와 메시지 송수신 점검)
 //
-// 요청 목록:
-//   join  { roomId, id, name, topic }            방 입장(또는 재접속). 첫 입장 순서는 유지된다.
-//   poll  { roomId, id }                         심박 + 멤버 목록 + 받은 메시지 수신
-//   send  { roomId, id, body }                   방의 모든 살아있는 멤버에게 body 브로드캐스트 (자기 자신 제외)
-//   leave { roomId, id }                         방 나가기 (탭 닫기 시 sendBeacon으로도 호출됨)
-//
-// 과금 안내: Netlify 새 무료 요금제(크레딧 방식)에서 함수는 연산 시간(GB-시간) 기준이므로,
-// 이 서버는 요청 하나를 최대한 빨리 끝내도록 설계했다 (폴링 1회 = 몇 백 밀리초 미만).
+// 메시지 저장 방식: 메시지마다 고유 키(i/방/받는사람/시각-보낸사람-번호)를 만들어 저장하고,
+// 받는 사람이 읽으면 그 키만 지운다. 동시에 보내도 키가 달라 아무 메시지도 사라지지 않는다.
 
 const ALIVE_MS = 12000;          // 이 시간 동안 poll이 없으면 방에서 나간 것으로 본다
-const GC_MS = 10 * 60 * 1000;    // 10분 이상 심박이 없는 멤버 기록은 입장 시 정리된다
-const BUCKET_MS = 20000;         // 받은편지함 버킷 단위 (읽은 편지는 2버킷 뒤에 지운다)
+const GC_MS = 10 * 60 * 1000;    // 10분 이상 지난 메시지·멤버 기록은 입장 시 정리된다
 const MAX_BODY = 60000;          // 메시지 본문 크기 제한(자)
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "POST, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type",
   "Content-Type": "application/json; charset=utf-8",
   "Cache-Control": "no-store",
@@ -55,13 +52,6 @@ function makeMemoryStore() {
     },
     set: async function (key, value) {
       data.set(key, typeof value === "string" ? value : JSON.stringify(value));
-    },
-    append: async function (key, value) {
-      let list = [];
-      const cur = data.get(key);
-      if (cur !== undefined) { try { list = JSON.parse(cur); } catch (e) { list = []; } }
-      list.push(typeof value === "string" ? value : JSON.stringify(value));
-      data.set(key, JSON.stringify(list));
     },
     delete: async function (key) { data.delete(key); },
     list: async function (opts) {
@@ -94,6 +84,12 @@ function validId(s) {
   return typeof s === "string" && s.length > 0 && s.length <= 100 && /^[A-Za-z0-9_-]+$/.test(s);
 }
 
+function padTs(ts) {
+  var out = String(ts);
+  while (out.length < 15) { out = "0" + out; }
+  return out;
+}
+
 async function listAlive(store, roomId, now) {
   const res = await store.list({ prefix: "m/" + roomId + "/" });
   const alive = [];
@@ -107,10 +103,52 @@ async function listAlive(store, roomId, now) {
   return alive;
 }
 
+// ---------- 자가진단 (GET) ----------
+
+async function selfTest() {
+  const store = await getStore();
+  const out = {
+    usingBlobs: blobsStore !== null,
+    usingMemoryFallback: blobsStore === null,
+    methods: {
+      set: typeof store.set,
+      get: typeof store.get,
+      delete: typeof store.delete,
+      list: typeof store.list,
+      append: typeof store.append,
+    },
+  };
+  try {
+    const now = Date.now();
+    const rid = "probe-" + now;
+    await store.set("m/" + rid + "/pa", JSON.stringify({ id: "pa", name: "A", topic: "t", joinTs: now, ts: now }));
+    await store.set("m/" + rid + "/pb", JSON.stringify({ id: "pb", name: "B", topic: "t", joinTs: now + 1, ts: now }));
+    const members = await listAlive(store, rid, now);
+    out.membersListed = members.length; // 2가 나와야 정상
+    const key = "i/" + rid + "/pb/" + padTs(now) + "-pa-1";
+    await store.set(key, JSON.stringify({ from: "pa", ts: now, body: { type: "probe", hello: "world" } }));
+    const v = await store.get(key, { type: "json" });
+    out.messageReadBack = v && v.body ? v.body.hello : null; // "world"가 나와야 정상
+    await store.delete(key);
+    await store.delete("m/" + rid + "/pa");
+    await store.delete("m/" + rid + "/pb");
+    out.selfTest = "ok";
+  } catch (e) {
+    out.selfTest = "error";
+    out.error = String((e && e.message) || e);
+  }
+  return out;
+}
+
 // ---------- 핸들러 ----------
 
 export default async function handler(req) {
   if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+
+  // GET: 원격에서 서버 상태를 점검할 수 있는 자가진단
+  if (req.method === "GET") {
+    return jsonOut(await selfTest());
+  }
   if (req.method !== "POST") return jsonOut({ ok: false, error: "POST만 지원합니다" }, 405);
 
   let body = null;
@@ -135,11 +173,19 @@ export default async function handler(req) {
     if (op === "join") {
       const name = typeof body.name === "string" && body.name.trim() ? body.name.trim().slice(0, 40) : "학생";
       const topic = typeof body.topic === "string" && body.topic.trim() ? body.topic.trim().slice(0, 80) : "";
-      // 오래된 멤버 기록 정리
+      // 오래된 멤버 기록과 편지 정리
       const res = await store.list({ prefix: "m/" + roomId + "/" });
       for (const b of res.blobs) {
         const v = await store.get(b.key, { type: "json" });
         if (!v || typeof v.ts !== "number" || now - v.ts > GC_MS) await store.delete(b.key);
+      }
+      const ires = await store.list({ prefix: "i/" + roomId + "/" });
+      for (const b of ires.blobs) {
+        // 키 형식: i/방/받는사람/시각-보낸사람-번호
+        const parts = b.key.split("/");
+        const tail = parts[3] || "";
+        const ts = parseInt(tail.split("-")[0], 10) || 0;
+        if (now - ts > GC_MS) await store.delete(b.key);
       }
       let m = await store.get(mkey, { type: "json" });
       if (m && typeof m.ts === "number" && now - m.ts <= ALIVE_MS) {
@@ -164,23 +210,17 @@ export default async function handler(req) {
       m.ts = now;
       await store.set(mkey, JSON.stringify(m));
       const members = await listAlive(store, roomId, now);
-      const cur = Math.floor(now / BUCKET_MS);
       const msgs = [];
-      const buckets = [0, 1];
-      for (const off of buckets) {
-        const v = await store.get("i/" + roomId + "/" + id + "/" + (cur - off), { type: "json" });
-        if (Array.isArray(v)) {
-          for (const s of v) {
-            let mm = s;
-            if (typeof s === "string") { try { mm = JSON.parse(s); } catch (e) { mm = null; } }
-            if (mm && mm.from !== id) msgs.push(mm);
-          }
-        }
+      const readKeys = [];
+      const ires = await store.list({ prefix: "i/" + roomId + "/" + id + "/" });
+      for (const b of ires.blobs) {
+        const v = await store.get(b.key, { type: "json" });
+        readKeys.push(b.key);
+        if (v && v.body && v.from !== id) msgs.push(v);
       }
       msgs.sort(function (a, b) { return (a.ts || 0) - (b.ts || 0); });
-      // 읽은 편지함 정리 (자기 박스만 지우므로 다른 사람과 충돌 없음)
-      await store.delete("i/" + roomId + "/" + id + "/" + (cur - 2));
-      await store.delete("i/" + roomId + "/" + id + "/" + (cur - 3));
+      // 읽은 편지는 지운다 (메시지마다 키가 달라, 동시에 도착한 새 편지는 지워지지 않는다)
+      for (const k of readKeys) await store.delete(k);
       return jsonOut({
         ok: true,
         members: members,
@@ -200,14 +240,12 @@ export default async function handler(req) {
         return jsonOut({ ok: false, error: "메시지가 너무 큽니다" }, 400);
       }
       const members = await listAlive(store, roomId, now);
-      const bucket = Math.floor(now / BUCKET_MS);
       let n = 0;
+      const seqText = typeof payload.seq === "number" ? String(payload.seq) : String(now);
       for (const mm of members) {
         if (mm.id === id) continue;
-        await store.append(
-          "i/" + roomId + "/" + mm.id + "/" + bucket,
-          JSON.stringify({ from: id, ts: now, body: payload })
-        );
+        const key = "i/" + roomId + "/" + mm.id + "/" + padTs(now) + "-" + id + "-" + seqText;
+        await store.set(key, JSON.stringify({ from: id, ts: now, body: payload }));
         n += 1;
       }
       return jsonOut({ ok: true, n: n, serverNow: now });
@@ -216,9 +254,8 @@ export default async function handler(req) {
     // --- 퇴장 ---
     if (op === "leave") {
       await store.delete(mkey);
-      const bucket = Math.floor(now / BUCKET_MS);
-      await store.delete("i/" + roomId + "/" + id + "/" + bucket);
-      await store.delete("i/" + roomId + "/" + id + "/" + (bucket - 1));
+      const ires = await store.list({ prefix: "i/" + roomId + "/" + id + "/" });
+      for (const b of ires.blobs) await store.delete(b.key);
       return jsonOut({ ok: true });
     }
 
