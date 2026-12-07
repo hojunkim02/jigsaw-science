@@ -150,8 +150,19 @@ export default function App() {
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState("");
   const [apiEndpoint, setApiEndpoint] = useState(function () {
-    try { return window.localStorage.getItem("jigsawApiEndpoint") || ""; }
-    catch (err) { return ""; }
+    // 1) 사용자가 직접 저장한 주소가 있으면 사용
+    try {
+      var saved = window.localStorage.getItem("jigsawApiEndpoint");
+      if (saved) return saved;
+    } catch (err) {}
+    // 2) Netlify 등 실제 사이트에서 열렸으면 같은 주소의 프록시 함수를 기본으로 사용 (별도 설정 불필요)
+    try {
+      var h = window.location.hostname;
+      if (h && h !== "localhost" && h.indexOf("127.0.0.1") === -1) {
+        return window.location.origin + "/.netlify/functions/chat";
+      }
+    } catch (err2) {}
+    return "";
   });
   const [showSettings, setShowSettings] = useState(false);
   // 팀 실시간 연결 상태
@@ -639,7 +650,7 @@ export default function App() {
                     {showSettings && (
                       <div className="mt-3 bg-slate-50 border border-slate-200 rounded-md p-3">
                         <div className="text-[11px] font-bold text-slate-600 mb-1">API 주소 (서버 프록시)</div>
-                        <p className="text-[10px] text-slate-500 mb-2">브라우저에서 AI API 서버로 직접 호출하면 CORS 정책에 막힙니다. 배포한 프록시 주소(예: https://내사이트.netlify.app/.netlify/functions/chat)를 입력하면 정상 동작합니다. 입력한 주소는 이 브라우저에 저장됩니다.</p>
+                        <p className="text-[10px] text-slate-500 mb-2">배포된 사이트에서는 이 사이트의 프록시 함수 주소가 자동으로 설정되므로 따로 입력할 필요가 없습니다. 다른 주소를 쓰고 싶을 때만 변경하세요. 입력한 주소는 이 브라우저에 저장됩니다.</p>
                         <input value={apiEndpoint} placeholder="https://내사이트.netlify.app/.netlify/functions/chat" onChange={function (e) { setApiEndpoint(e.target.value); try { window.localStorage.setItem("jigsawApiEndpoint", e.target.value); } catch (err) {} }}
                           className="w-full text-xs border border-slate-300 rounded-md p-2 focus:outline-none focus:ring-2 focus:ring-indigo-400" />
                       </div>
